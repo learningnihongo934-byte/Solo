@@ -12,7 +12,7 @@ async function lookup(query) {
     const r = await fetch(url, { headers: { 'User-Agent': 'Solo/1.0 (local desktop app)' }, signal: AbortSignal.timeout(8000) });
     const j = await r.json();
     const page = j.query && Object.values(j.query.pages || {})[0];
-    if (page && page.extract && !/may refer to:/.test(page.extract)) {
+    if (page && page.extract && !/may refer to:/.test(page.extract) && !/^(Glossary|List|Lists|Outline|Index|Timeline|History) of\b/i.test(page.title)) {
       hit = { title: page.title, text: page.extract.replace(/\s+/g, ' ').trim(), url: page.fullurl };
     }
   } catch { /* offline: no facts, the rubric still asks for caution */ }
@@ -32,7 +32,7 @@ async function factsFor(entities, max = 3) {
 
 function factsBlock(facts) {
   if (!facts || !facts.length) return '';
-  return `\nFacts from Wikipedia (true; don't contradict them):\n${facts.map(f => `- ${f.title}: ${f.text.slice(0, 700)}`).join('\n')}\n`;
+  return `\nBackground facts (private notes only you can see; nobody in the thread posted them, so never mention or cite them, just don't contradict them):\n${facts.map(f => `- ${f.title}: ${f.text.slice(0, 700)}`).join('\n')}\n`;
 }
 
 module.exports = { factsFor, factsBlock };

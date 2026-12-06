@@ -12,7 +12,19 @@ function redditDefault() {
   return `${pick(ADJ)}${sep}${pick(NOUN)}${n === '' ? '' : sep + n}`;
 }
 
-const SCHEMA = { type: 'object', properties: { names: { type: 'array', items: { type: 'string' } } }, required: ['names'] };
+const SHAPES = {
+  mashed: [5, 'lowercase words mashed together, no separators (shape: ilikemysoupcold)'],
+  camel: [5, 'a CamelCase phrase (shape: NotMyFirstRodeo)'],
+  snake: [4, 'a snake_case phrase or in-joke from the topic (shape: guts_did_nothing_wrong)'],
+  handle: [5, 'a real-looking personal handle: name, initials, maybe a short number (shapes: danielk_, mkovacs, jen-t, rob_h87)'],
+  pun: [3, 'a pun or joke on the topic'],
+  odd: [4, 'a random noun pair or object, unrelated to the topic (shape: lamp-goblin)'],
+  gamer: [3, 'a gamer tag or an old internet meme reference'],
+  throwaway: [1, 'a throwaway account'],
+};
+const EXAMPLES = new Set(['ilikemysoupcold', 'notmyfirstrodeo', 'gutsdidnothingwrong', 'danielk', 'mkovacs', 'jent', 'robh87', 'lampgoblin', 'tiredofwaitingfors2', 'probablyatworkrn', 'dontspoilch1100', 'soupwizard']);
+const key = n => n.toLowerCase().replace(/[^a-z0-9]/g, '');
+const SCHEMA = { type: 'object', properties: Object.fromEntries(Object.keys(SHAPES).map(k => [k, { type: 'array', items: { type: 'string' } }])), required: Object.keys(SHAPES) };
 
 class Names {
   constructor(llm, used) {
@@ -23,21 +35,24 @@ class Names {
 
   async refill(sub, topic) {
     const res = await this.llm.json(
-      'You invent believable Reddit usernames. Reply with JSON only.',
-      `Invent 30 Reddit usernames for 30 different people who post in s/${sub} (topic: ${topic}).
-Real usernames are all over the place, so mix it up:
-- about a third reference the topic, a niche in-joke, a character, a player or a piece of gear from it
-- some have nothing to do with the topic at all: hobbies, food, jobs, old memes, random words
-- some look like real names or handles: firstname + numbers, initials, a gamer tag
-- some are lowercase mashups, some CamelCase, some use underscores, a couple are throwaways
-- a few are puns or jokes
-3 to 20 characters, only letters, digits, _ and -. All different. No "enjoyer", "lover", "fan", "official" or "the_real".`,
+      'You invent believable, varied Reddit usernames. Reply with JSON only.',
+      `Invent Reddit usernames for different people who post in s/${sub} (topic: ${topic}). Each list is a different style; the shapes are only examples of the style, never reuse them:\n${Object.entries(SHAPES).map(([k, [n, d]]) => `- ${k}: ${n} names, ${d}`).join('\n')}\nRules: 3 to 20 characters, only letters, digits, _ and -. Never "Character + numbers" like Naruto123. No "enjoyer", "lover", "fan", "official" or "the_real". Every name different.`,
       SCHEMA, { temperature: 1.05, maxTokens: 500 });
     const used = this.used();
-    const fresh = [...new Set((res.names || []).map(n => String(n).trim().replace(/^u\//, '')))]
-      .filter(n => VALID.test(n) && !used.has(n) && !/(enjoyer|lover|official|the_real)/i.test(n));
+    const seen = new Set();
+    const fresh = [];
+    for (const k of Object.keys(SHAPES)) {
+      for (let n of res[k] || []) {
+        n = String(n).trim().replace(/^u\//, '');
+        if (!VALID.test(n) || used.has(n) || EXAMPLES.has(key(n)) || seen.has(key(n)) || /(enjoyer|lover|official|the_real)/i.test(n)) continue;
+        seen.add(key(n)); fresh.push(n);
+      }
+    }
+    // keep the ones that end in numbers to about a quarter, like real Reddit
+    const plain = fresh.filter(n => !/\d{2,}$/.test(n)), numbered = fresh.filter(n => /\d{2,}$/.test(n));
+    const mixed = [...plain, ...numbered.slice(0, Math.ceil(plain.length / 3))];
     const pool = this.pools.get(sub) || [];
-    pool.push(...fresh.sort(() => Math.random() - 0.5));
+    pool.push(...mixed.sort(() => Math.random() - 0.5));
     this.pools.set(sub, pool);
   }
 
