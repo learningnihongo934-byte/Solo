@@ -21,10 +21,14 @@ async function lookup(query) {
 }
 
 // entities: ["Monster (manga)", "Berserk (manga)"] -> [{ title, text, url }]
-async function factsFor(entities, max = 3) {
+// `text` (optional): only keep pages whose name actually appears in it, so vague posts don't pull junk
+async function factsFor(entities, max = 3, text = '') {
   const out = [];
+  const hay = text.toLowerCase();
   for (const e of [...new Set((entities || []).map(s => String(s).trim()).filter(Boolean))].slice(0, max)) {
     const f = await lookup(e);
+    const base = f && f.title.replace(/\s*\(.*\)$/, '').toLowerCase();
+    if (f && hay && (!hay.includes(base) || base.length < 3)) continue;
     if (f && !out.some(x => x.title === f.title)) out.push(f);
   }
   return out;

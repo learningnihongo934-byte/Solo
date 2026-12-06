@@ -279,7 +279,7 @@ class Engine extends EventEmitter {
     const post = postId && this.store.postById.get(postId);
     if (post && this.s.facts !== false && (res.entities || []).length) {
       const have = new Set((post.facts || []).map(f => f.title));
-      const add = (await factsFor(res.entities)).filter(f => !have.has(f.title));
+      const add = (await factsFor(res.entities, 3, text)).filter(f => !have.has(f.title));
       post.facts = [...(post.facts || []), ...add].slice(0, 4);
       this.store.save();
     }
@@ -376,7 +376,7 @@ class Engine extends EventEmitter {
         const title = clip((res.title || '').replace(/^["']|["']$/g, '').trim(), 300);
         if (!title) return null;
         if (this.s.facts !== false && (res.entities || []).length) {
-          const more = await factsFor(res.entities);
+          const more = (await factsFor(res.entities, 3, `${title} ${res.body || ''}`)).filter(f => f.title.toLowerCase() !== topic);
           for (const f of more) if (!facts.some(x => x.title === f.title)) facts.push(f);
           facts = facts.slice(0, 4);
         }
