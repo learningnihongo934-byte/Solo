@@ -7,7 +7,9 @@ const { LLM } = require('./llm');
 const { Engine, normTag } = require('./engine');
 const { Guard } = require('./guard');
 
-if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
+// a test copy with its own data folder (SOLO_HOME) can run next to the real app
+if (process.env.SOLO_HOME) app.setPath('userData', process.env.SOLO_HOME);
+else if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
 
 const HOME = process.env.SOLO_HOME || path.join(app.getPath('userData'));
 const store = new Store(HOME);
@@ -37,6 +39,8 @@ function pollView(p, s) {
   const options = p.poll.options.map((o, i) => ({ text: o.text, votes: Math.round(total * o.w / sum) + (p.poll.choice === i ? 1 : 0) }));
   return { options, choice: p.poll.choice, total: options.reduce((a, o) => a + o.votes, 0) };
 }
+const AWARDS = { gold: 'Gold', helpful: 'Helpful', wholesome: 'Wholesome', lol: 'LOL', fire: 'Fire' };
+const awardsOf = x => (x.awards || []).reduce((m, a) => { m[a.k] = (m[a.k] || 0) + 1; return m; }, {});
 function postView(p) {
   const cs = store.commentsOf(p.id);
   const sc = score(p, TAU_POST);
@@ -47,14 +51,14 @@ function postView(p) {
     link: p.link, source: p.source, kind: p.kind, created: p.created, tags: p.tags || [],
     score: sc, userVote: p.userVote || 0, mine: !!p.mine,
     comments: cs.filter(c => !c.deleted && !c.mod).length,
-    youCommented: cs.some(c => c.mine),
+    youCommented: cs.some(c => c.mine), awards: awardsOf(p),
   };
 }
 function commentView(c) {
   return {
     id: c.id, postId: c.postId, parentId: c.parentId, author: c.deleted ? '[deleted]' : (c.mine ? d().me.name : c.author),
     body: c.body, created: c.created, score: score(c, TAU_COMMENT), userVote: c.userVote || 0,
-    mine: !!c.mine, op: !!c.op, deleted: !!c.deleted, mod: !!c.mod, sticky: !!c.sticky, edited: c.edited || null,
+    mine: !!c.mine, op: !!c.op, deleted: !!c.deleted, mod: !!c.mod, sticky: !!c.sticky, edited: c.edited || null, awards: awardsOf(c),
   };
 }
 function hot(p) {
@@ -168,6 +172,25 @@ const api = {
     const typing = engine.status.state === 'writing' && engine.status.what === 'dm' && engine.status.author === name;
     return { name, msgs: c ? c.msgs : [], typing, bio: (d().bios || {})[name] || null, known: engine.usedNames().has(name) };
   },
+  award({ kind, id, type }) {
+    if (!AWARDS[type]) throw new Error('Unknown award');
+    const x = kind === 'post' ? store.postById.get(id) : store.commentById.get(id);
+    if (!x || x.mine || x.mod) throw new Error("Can't award that");
+    x.awards = x.awards || [];
+    if (x.awards.some(a => a.from === 'me')) throw new Error('You already gave this an award');
+    x.awards.push({ k: type, from: 'me', at: Date.now() });
+    // the classic: they edit to say thanks (no model call, just how people do it)
+    if (Math.random() < 0.55 && !/\n\n\*\*Edit/.test(x.body || '')) {
+      const lines = { gold: ['thanks for the gold kind stranger', 'wow my first gold, thank you', 'thank you for the gold, did not expect this to blow up'],
+        helpful: ['thanks for the award, glad it helped', 'appreciate the award!'], wholesome: ['aw thank you for the wholesome', 'this made my day, thanks'],
+        lol: ['thanks for the award lol', 'glad someone laughed'], fire: ['thanks for the award!', 'appreciate it stranger'] }[type];
+      const line = lines[Math.floor(Math.random() * lines.length)];
+      x.body = (x.body || '') + `\n\n**Edit:** ${line}`;
+      x.edited = Date.now();
+    }
+    store.save();
+    return kind === 'post' ? postView(x) : commentView(x);
+  },
   sendDM(name, body) {
     body = (body || '').trim();
     if (!body) throw new Error('Empty message');
@@ -181,8 +204,9 @@ const api = {
   },
   inbox() {
     return d().inbox.slice().reverse().slice(0, 300).map(i => {
-      const c = store.commentById.get(i.commentId), p = store.postById.get(i.postId);
-      if (!c || !p) return null;
+      const c = i.commentId && store.commentById.get(i.commentId), p = store.postById.get(i.postId);
+      if (!p || (i.commentId && !c)) return null;
+      if (i.type === 'milestone' || i.type === 'award') return { ...i, comment: c ? commentView(c) : null, postTitle: p.title, sub: p.sub, context: c ? c.body : p.title };
       const parent = c.parentId && store.commentById.get(c.parentId);
       return { ...i, comment: commentView(c), postTitle: p.title, sub: p.sub, context: parent ? parent.body : p.title };
     }).filter(Boolean);
@@ -325,6 +349,47 @@ ipcMain.handle('solo', async (_e, name, args) => {
   return api[name](...(args || []));
 });
 
+const MILESTONES = [25, 100, 250, 500, 1000, 2500, 5000, 10000, 25000];
+function checkMilestones() {
+  if (!d().me || !d().me.onboarded) return;
+  const names = [...engine.usedNames()].filter(n => n !== d().me.name && n !== 'AutoModerator');
+  const out = [];
+  const check = (x, kind) => {
+    if (x.deleted) return;
+    const sc = score(x, kind === 'post' ? TAU_POST : TAU_COMMENT);
+    const m = MILESTONES.filter(v => sc >= v).pop();
+    if (!m || m <= (x.milestone || 0)) return;
+    x.milestone = m;
+    const postId = kind === 'post' ? x.id : x.postId;
+    out.push({ id: store.id('i'), type: 'milestone', n: m, kind, postId, commentId: kind === 'comment' ? x.id : null, at: Date.now(), read: false });
+    // strangers hand out awards to things that do well
+    if (names.length && Math.random() < (m >= 250 ? 0.6 : m >= 100 ? 0.35 : 0.12)) {
+      const keys = Object.keys(AWARDS), k = m >= 1000 && Math.random() < 0.5 ? 'gold' : keys[Math.floor(Math.random() * keys.length)];
+      const from = names[Math.floor(Math.random() * names.length)];
+      x.awards = x.awards || [];
+      x.awards.push({ k, from, at: Date.now() });
+      out.push({ id: store.id('i'), type: 'award', award: k, from, kind, postId, commentId: kind === 'comment' ? x.id : null, at: Date.now() + 1, read: false });
+    }
+  };
+  for (const p of d().posts) if (p.mine) check(p, 'post');
+  for (const c of d().comments) if (c.mine) check(c, 'comment');
+  if (!out.length) return;
+  d().inbox.push(...out);
+  store.save();
+  push({ type: 'unread', unread: d().inbox.filter(i => !i.read).length });
+  updateTray();
+  const focused = win && !win.isDestroyed() && win.isVisible() && win.isFocused();
+  if (d().settings.notify && !focused && Notification.isSupported()) {
+    const top = out.find(i => i.type === 'award') || out[out.length - 1];
+    const n = new Notification(top.type === 'award'
+      ? { title: `u/${top.from} gave your ${top.kind} ${AWARDS[top.award]}`, body: (store.postById.get(top.postId) || {}).title || '' }
+      : { title: `Your ${top.kind} passed ${top.n.toLocaleString()} upvotes`, body: (store.postById.get(top.postId) || {}).title || '' });
+    n.on('click', () => { showWindow(); push({ type: 'navigate', hash: `#/p/${top.postId}${top.commentId ? '?c=' + top.commentId : ''}` }); });
+    n.show();
+  }
+}
+setInterval(() => { try { checkMilestones(); } catch (e) { console.error('milestones', e); } }, 45000);
+
 function chatUnread() { return Object.values(d().chats || {}).reduce((n, c) => n + (c.unread || 0), 0); }
 
 function push(ev) {
@@ -441,6 +506,8 @@ async function shots(dir) {
   const wait = ms => new Promise(r => setTimeout(r, ms));
   await new Promise(r => win.webContents.once('did-finish-load', r));
   win.setSize(1440, 960); win.showInactive(); win.webContents.setBackgroundThrottling(false);
+  checkMilestones();
+  if (process.env.SOLO_PRE) { try { console.log('pre:', await win.webContents.executeJavaScript(process.env.SOLO_PRE)); } catch (e) { console.log('pre failed', e.message); } }
   const first = d().posts.slice().sort((a, b) => store.commentsOf(b.id).length - store.commentsOf(a.id).length)[0];
   const thumbPost = d().posts.find(p => p.thumb);
   const sub = Object.keys(d().subs)[0];

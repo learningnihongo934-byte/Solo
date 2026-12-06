@@ -199,6 +199,30 @@ function pollMini(p) {
   const top = p.poll.options.reduce((a, o) => o.votes > a.votes ? o : a, p.poll.options[0]);
   return `<div class="poll-mini">${I.poll}<span>Poll · ${p.poll.options.length} options · ${plural(p.poll.total, 'vote')}</span>${p.poll.choice != null ? `<span class="hint">you voted · leading: ${esc(top.text)}</span>` : '<span class="cta">Vote</span>'}</div>`;
 }
+const AWARD_INFO = {
+  gold: ['Gold', '#f59f00', '<circle cx="10" cy="10" r="6.5" fill="#ffd43b" stroke="#e67700" stroke-width="1.3"/><path d="M10 6.8v6.4M8 8.5h3a1.2 1.2 0 0 1 0 2.4H9a1.2 1.2 0 0 0 0 2.4h3" stroke="#e67700" stroke-width="1.2" fill="none" stroke-linecap="round"/>'],
+  helpful: ['Helpful', '#1c7ed6', '<circle cx="10" cy="10" r="7" fill="#4dabf7"/><path d="M10 6.5v7M6.5 10h7" stroke="#fff" stroke-width="2" stroke-linecap="round"/>'],
+  wholesome: ['Wholesome', '#e64980', '<path d="M10 16s-6-3.6-6-7.6A3.3 3.3 0 0 1 10 6.6a3.3 3.3 0 0 1 6 1.8C16 12.4 10 16 10 16z" fill="#f06595"/>'],
+  lol: ['LOL', '#f08c00', '<circle cx="10" cy="10" r="7" fill="#ffd43b"/><path d="M7 8.5l1.5 1M13 8.5l-1.5 1" stroke="#5c3d00" stroke-width="1.2" stroke-linecap="round"/><path d="M6.8 11.5q3.2 4 6.4 0z" fill="#5c3d00"/>'],
+  fire: ['Fire', '#e8590c', '<path d="M10 3.5c1 2.5 4.5 4 4.5 8a4.5 4.5 0 0 1-9 0c0-2 1-3 2-4 0 1.5.8 2.3 1.6 2.3C9 8.5 8.6 6 10 3.5z" fill="#ff922b"/><path d="M10 10c.8 1 2 1.6 2 3a2 2 0 0 1-4 0c0-1 .8-1.6 2-3z" fill="#ffd43b"/>'],
+};
+const awardIcon = (k, size = 16) => `<svg viewBox="0 0 20 20" width="${size}" height="${size}">${AWARD_INFO[k] ? AWARD_INFO[k][2] : ''}</svg>`;
+function toast(msg) {
+  let t = document.querySelector('.toast');
+  if (!t) { t = document.createElement('div'); t.className = 'toast'; document.body.appendChild(t); }
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2600);
+}
+function awardsRow(a) {
+  const ks = Object.keys(a || {});
+  if (!ks.length) return '';
+  const total = ks.reduce((s, k) => s + a[k], 0);
+  return `<span class="awards" title="${ks.map(k => `${AWARD_INFO[k][0]} × ${a[k]}`).join(', ')}">${ks.map(k => awardIcon(k)).join('')}${total > 1 ? `<b>${total}</b>` : ''}</span>`;
+}
+function awardMenu(kind, id) {
+  return `<div class="award-menu" data-award-menu>${Object.entries(AWARD_INFO).map(([k, [n]]) => `<button data-give="${k}" data-kind="${kind}" data-id="${id}">${awardIcon(k, 22)}<span>${n}</span></button>`).join('')}</div>`;
+}
+
 function cardHtml(p, opts = {}) {
   const compact = S.density === 'compact';
   const thumb = p.thumb ? `<a class="thumb" href="#/p/${p.id}"><img src="${esc(p.thumb)}" alt="" loading="lazy"></a>` : '';
@@ -210,6 +234,7 @@ function cardHtml(p, opts = {}) {
         ${p.mine ? '<span class="chip you">you</span>' : ''}
         <span class="dotsep"></span><span>${ago(p.created)}</span>
         ${opts.hideSub || compact ? '' : `<span class="dotsep"></span><a class="by" href="#/u/${encodeURIComponent(p.author)}">u/${esc(p.author)}</a>`}
+        ${awardsRow(p.awards)}
       </div>
       <h2><a href="#/p/${p.id}">${esc(p.title)}</a> ${flairChip(p.flair)}</h2>
       ${preview}
@@ -378,6 +403,7 @@ function commentHtml(c, depth = 0) {
         <span class="dotsep"></span><span title="${new Date(c.created).toLocaleString()}">${ago(c.created)}</span>
         ${c.edited ? '<span class="hint">· edited</span>' : ''}
         ${c.sticky ? `<span class="pinned">${I.pin}Pinned</span>` : ''}
+        ${awardsRow(c.awards)}
         ${isNew ? '<span class="chip new">new</span>' : ''}
         <span class="collapsed-note"></span>
       </div></div>
@@ -385,6 +411,7 @@ function commentHtml(c, depth = 0) {
       <div class="tools">
         ${c.mod ? '' : voteHtml('comment', c.id, c.score, c.userVote)}
         ${c.deleted || c.mod ? '' : `<button class="tbtn" data-reply>${I.comment}Reply</button>`}
+        ${c.deleted || c.mod || c.mine ? '' : `<span class="award-wrap"><button class="tbtn" data-award="comment:${c.id}" title="Give an award">${awardIcon('gold', 16)}Award</button></span>`}
         ${c.mine && !c.deleted ? '<button class="tbtn" data-edit>Edit</button><button class="tbtn" data-del>Delete</button>' : ''}
       </div>
       <div class="reply-slot"></div>
@@ -486,6 +513,8 @@ async function renderPost(id, focusC, thread, token) {
         ${voteHtml('post', p.id, p.score, p.userVote)}
         <span class="pill">${I.comment}<span data-count="${p.id}">${fmt(p.comments)}</span></span>
         <button class="pill icon${p.saved ? ' on' : ''}" data-save="${p.id}">${p.saved ? I.saved : I.save}<span>${p.saved ? 'Saved' : 'Save'}</span></button>
+        ${p.mine ? '' : `<span class="award-wrap"><button class="pill icon" data-award="post:${p.id}" title="Give an award">${awardIcon('gold', 18)}<span>Award</span></button></span>`}
+        ${awardsRow(p.awards)}
         ${p.mine ? '<button class="tbtn" id="editPost">Edit</button><button class="tbtn" id="delPost">Delete</button>' : ''}
         <span class="grow"></span><span class="hint">${p.ratio}% upvoted</span>
       </div>
@@ -623,6 +652,30 @@ view.addEventListener('click', async e => {
     mute.textContent = S.state.interestMap[tag].muted ? 'Unmute this topic' : 'Mute this topic';
     return;
   }
+  const ab = t.closest('[data-award]');
+  if (ab) {
+    const open = $('[data-award-menu]');
+    if (open) { const same = open.parentNode === ab.parentNode; open.parentNode.removeChild(open); if (same) return; }
+    const [kind, id] = ab.dataset.award.split(':');
+    ab.insertAdjacentHTML('afterend', awardMenu(kind, id));
+    return;
+  }
+  const give = t.closest('[data-give]');
+  if (give) {
+    const { kind, id } = give.dataset;
+    const menu = give.closest('[data-award-menu]');
+    try {
+      const v = await call('award', { kind, id, type: give.dataset.give });
+      if (v && kind === 'comment') {
+        const c = S.comments.find(x => x.id === id); if (c) Object.assign(c, v);
+        const el = $(`[data-c="${id}"]`);
+        if (el) { const nw = document.createElement('div'); nw.innerHTML = commentHtml(v, +el.dataset.depth); const fresh = nw.firstElementChild; const kids = el.querySelector(':scope > .content > .kids'); fresh.querySelector('.kids').replaceWith(kids); el.replaceWith(fresh); }
+      } else if (v) { renderPost(S.postId, null, null, routeToken); }
+    } catch (e) { toast(String(e.message || e).replace(/^.*Error: /, '')); }
+    if (menu && menu.parentNode) menu.parentNode.removeChild(menu);
+    return;
+  }
+  if (!t.closest('[data-award-menu]')) { const m = $('[data-award-menu]'); if (m) m.parentNode.removeChild(m); }
   const cm = t.closest('.cmt');
   if (cm && t.closest('[data-collapse]')) {
     cm.classList.toggle('collapsed');
@@ -814,10 +867,11 @@ async function renderInbox(token) {
   const label = { comment_reply: 'replied to your comment', post_reply: 'commented on your post', mention: 'mentioned you' };
   view.innerHTML = `<div class="narrow">
     <div class="page-title"><h1>Inbox</h1>${items.some(i => !i.read) ? '<button class="btn soft small" id="readAll">Mark all as read</button>' : ''}</div>
-    ${items.length ? `<div class="card list">${items.map(i => `<div class="list-item ${i.read ? '' : 'unread'}" data-go="#/p/${i.postId}?c=${i.commentId}" data-read="${i.id}">
-      <div class="meta">${av(i.comment.author, 20)}<a href="#/u/${encodeURIComponent(i.comment.author)}"><b style="color:var(--text)">u/${esc(i.comment.author)}</b></a><span>${label[i.type]}</span><span class="dotsep"></span>${subIcon(i.sub, 16)}<a class="sub" href="#/s/${encodeURIComponent(i.sub)}">s/${esc(i.sub)}</a><span class="dotsep"></span><span>${ago(i.at)}</span></div>
+    ${items.length ? `<div class="card list">${items.map(i => `<div class="list-item ${i.read ? '' : 'unread'}" data-go="#/p/${i.postId}${i.commentId ? '?c=' + i.commentId : ''}" data-read="${i.id}">
+      ${i.type === 'milestone' || i.type === 'award' ? `<div class="meta">${i.type === 'award' ? `${awardIcon(i.award, 20)}<a href="#/u/${encodeURIComponent(i.from)}"><b style="color:var(--text)">u/${esc(i.from)}</b></a><span>gave your ${i.kind} ${esc((AWARD_INFO[i.award] || [''])[0])}</span>` : `<span class="ms-badge">▲</span><b style="color:var(--text)">Your ${i.kind} passed ${fmt(i.n)} upvotes</b>`}<span class="dotsep"></span>${subIcon(i.sub, 16)}<a class="sub" href="#/s/${encodeURIComponent(i.sub)}">s/${esc(i.sub)}</a><span class="dotsep"></span><span>${ago(i.at)}</span></div>
+      <div class="ctx">${esc(i.postTitle || '')}</div>${i.comment ? `<div class="body">${md(i.comment.body)}</div>` : ''}` : `<div class="meta">${av(i.comment.author, 20)}<a href="#/u/${encodeURIComponent(i.comment.author)}"><b style="color:var(--text)">u/${esc(i.comment.author)}</b></a><span>${label[i.type]}</span><span class="dotsep"></span>${subIcon(i.sub, 16)}<a class="sub" href="#/s/${encodeURIComponent(i.sub)}">s/${esc(i.sub)}</a><span class="dotsep"></span><span>${ago(i.at)}</span></div>
       <div class="ctx">${esc(i.context || '')}</div>
-      <div class="body">${md(i.comment.body)}</div></div>`).join('')}</div>`
+      <div class="body">${md(i.comment.body)}</div>`}</div>`).join('')}</div>`
       : '<div class="empty"><h3>Nothing yet</h3><p>Post something or reply to a thread. Replies to you show up here.</p></div>'}
   </div>`;
   const ra = $('#readAll');
