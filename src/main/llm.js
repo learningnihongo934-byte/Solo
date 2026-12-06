@@ -1,0 +1,96 @@
+// Talks to a local Ollama server. One request at a time (the engine serialises calls).
+const { spawn } = require('child_process');
+const fs = require('fs');
+
+const OLLAMA_BINS = ['/usr/local/bin/ollama', '/opt/homebrew/bin/ollama', '/Applications/Ollama.app/Contents/Resources/ollama'];
+
+class LLM {
+  constructor(getSettings) {
+    this.getSettings = getSettings;
+    this.pulling = null;
+  }
+  get url() { return this.getSettings().ollamaUrl.replace(/\/$/, ''); }
+  get model() { return this.getSettings().model; }
+
+  async status() {
+    try {
+      const r = await fetch(this.url + '/api/tags', { signal: AbortSignal.timeout(2500) });
+      const j = await r.json();
+      const models = (j.models || []).map(m => m.name);
+      const want = this.model.includes(':') ? this.model : this.model + ':latest';
+      return { up: true, models, hasModel: models.includes(want) || models.includes(this.model), pulling: this.pulling };
+    } catch {
+      return { up: false, models: [], hasModel: false, pulling: this.pulling };
+    }
+  }
+
+  // Start `ollama serve` if nothing is listening (the Ollama app usually does this itself).
+  async ensureServer() {
+    if ((await this.status()).up) return true;
+    const bin = OLLAMA_BINS.find(b => fs.existsSync(b));
+    if (!bin) return false;
+    try {
+      const child = spawn(bin, ['serve'], { detached: true, stdio: 'ignore' });
+      child.unref();
+    } catch { return false; }
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 500));
+      if ((await this.status()).up) return true;
+    }
+    return false;
+  }
+
+  async pull(onProgress) {
+    if (this.pulling) return;
+    this.pulling = { status: 'starting', pct: 0 };
+    try {
+      const r = await fetch(this.url + '/api/pull', {
+        method: 'POST', body: JSON.stringify({ model: this.model, stream: true }),
+      });
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+          if (!line.trim()) continue;
+          const j = JSON.parse(line);
+          if (j.error) throw new Error(j.error);
+          this.pulling = { status: j.status, pct: j.total ? Math.round((j.completed || 0) / j.total * 100) : this.pulling.pct };
+          onProgress && onProgress(this.pulling);
+        }
+      }
+    } finally {
+      this.pulling = null;
+      onProgress && onProgress(null);
+    }
+  }
+
+  // Ask for JSON that matches `schema`. Returns the parsed object.
+  async json(system, user, schema, { temperature = 0.95, maxTokens = 700 } = {}) {
+    const body = {
+      model: this.model,
+      stream: false,
+      think: false,
+      format: schema,
+      keep_alive: '10m',
+      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+      options: { temperature, top_p: 0.95, repeat_penalty: 1.08, num_predict: maxTokens, num_ctx: 6144 },
+    };
+    const r = await fetch(this.url + '/api/chat', {
+      method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(180000),
+    });
+    if (!r.ok) throw new Error(`ollama ${r.status}: ${(await r.text()).slice(0, 200)}`);
+    const j = await r.json();
+    let text = (j.message && j.message.content) || '';
+    text = text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    const start = text.indexOf('{');
+    return JSON.parse(start > 0 ? text.slice(start) : text);
+  }
+}
+
+module.exports = { LLM };

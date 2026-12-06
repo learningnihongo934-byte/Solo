@@ -1,0 +1,39 @@
+{
+  "name": "solo",
+  "productName": "Solo",
+  "version": "1.0.0",
+  "description": "A Reddit-style board where you are the only human. Local AI users post, reply and argue about the things you like.",
+  "main": "src/main/main.js",
+  "author": "Virat Reddy Kaukuntla",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "node tools/smoke.js"
+  },
+  "build": {
+    "appId": "tech.rennko.solo",
+    "productName": "Solo",
+    "directories": {
+      "output": "dist.noindex"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.social-networking",
+      "icon": "build/icon.icns",
+      "identity": null,
+      "target": [
+        "dir"
+      ],
+      "extendInfo": {
+        "LSUIElement": false
+      }
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  }
+}
