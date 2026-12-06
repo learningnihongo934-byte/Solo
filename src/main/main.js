@@ -5,12 +5,14 @@ const path = require('path');
 const { Store } = require('./store');
 const { LLM } = require('./llm');
 const { Engine, normTag } = require('./engine');
+const { Guard } = require('./guard');
 
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
 
 const HOME = process.env.SOLO_HOME || path.join(app.getPath('userData'));
 const store = new Store(HOME);
-const llm = new LLM(() => store.data.settings);
+const guard = new Guard(() => store.data.settings);
+const llm = new LLM(() => store.data.settings, guard);
 const engine = new Engine(store, llm);
 const d = () => store.data;
 
@@ -316,6 +318,7 @@ function statusLine() {
     case 'paused': return 'Paused';
     case 'setup': return 'Waiting for setup';
     case 'error': return 'Last write failed, retrying';
+    case 'waiting': return st.message || 'Waiting';
     default: return 'Idle, more soon';
   }
 }
@@ -346,6 +349,7 @@ app.on('before-quit', () => { quitting = true; store.flush(); });
 app.on('window-all-closed', () => { /* stay alive in the menu bar */ });
 
 app.whenReady().then(() => {
+  guard.power = require('electron').powerMonitor;
   const icon = nativeImage.createFromPath(path.join(__dirname, '../assets/trayTemplate.png'));
   icon.setTemplateImage(true);
   tray = new Tray(icon);

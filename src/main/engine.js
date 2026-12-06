@@ -1,7 +1,9 @@
 // The engine: a single loop that decides what the AI users do next, writes it with the
 // local model, and learns what you like from your posts, comments and votes.
 const { EventEmitter } = require('events');
-const { username } = require('./names');
+const { Names } = require('./names');
+const { factsFor, factsBlock } = require('./facts');
+const rubric = require('./rubric');
 const feeds = require('./feeds');
 
 const rand = Math.random;
@@ -20,7 +22,8 @@ const normTag = t => (t || '').toLowerCase().replace(/^(#|\/?[rsu]\/)+/, '').rep
 const SYSTEM = `You write posts and comments for Solo, a Reddit-style forum. Every account is a different random person with their own life, opinions and way of typing.
 Write exactly like real Reddit users:
 - casual, specific and opinionated; short far more often than long
-- concrete details: brands, prices, numbers, places, what happened to you (make up plausible ones)
+- concrete details from your own life: what you bought, where you were, what happened to you (made-up personal experiences are fine)
+- about real things (shows, games, players, products, events) only state facts you are sure of or that you are given. If you're not sure, don't give numbers, dates, episode counts or stats. Being vague beats being wrong.
 - people disagree, joke, nitpick, go off on tangents, are sometimes wrong, sometimes rude, sometimes wholesome
 - plain text with light markdown at most (italics, bold, > quotes, a short list only if this person would). No headings.
 - never emoji, never hashtags, never sign your name, never start with the username you reply to
@@ -95,6 +98,18 @@ class Engine extends EventEmitter {
     this.nextBackground = 0;
     this.threadsSinceSuggest = 0;
     this.running = false;
+    this.names = new Names(llm, () => this.usedNames());
+    if (llm.guard) llm.guard.onWait = reason => {
+      if (reason) { if (!this._held) this._held = this.status; if (this.status.message !== reason) this.setStatus({ state: 'waiting', message: reason }); }
+      else if (this._held) { const h = this._held; this._held = null; this.setStatus(h); }
+    };
+  }
+  usedNames() {
+    if (!this._used || this._usedAt !== this.d.posts.length + this.d.comments.length) {
+      this._used = new Set([...this.d.posts.map(p => p.author), ...this.d.comments.map(c => c.author), this.d.me.name]);
+      this._usedAt = this.d.posts.length + this.d.comments.length;
+    }
+    return this._used;
   }
   get d() { return this.store.data; }
   get s() { return this.d.settings; }
@@ -177,6 +192,7 @@ class Engine extends EventEmitter {
   }
 
   async run(job) {
+    this.llm.urgent = !!job.urgent;
     if (job.type === 'thread') return this.writeThread(job);
     if (job.type === 'reply') return this.writeComment(job);
     if (job.type === 'extract') return this.extract(job);
@@ -243,12 +259,18 @@ class Engine extends EventEmitter {
     const known = Object.keys(this.d.interests).slice(0, 80).join(', ');
     const res = await this.llm.json(
       'You tag forum posts with topics. Reply with JSON only.',
-      `Someone wrote this on a forum:\n"""${clip(text, 1500)}"""\n\nList 1 to 3 topics this shows they are interested in, as short lowercase tags (1-3 words) like "mechanical keyboards", "nba", "sourdough". Prefer specific, reusable topics. If one of these existing tags fits, reuse it exactly: ${known || '(none yet)'}`,
-      { type: 'object', properties: { tags: { type: 'array', items: { type: 'string' } } }, required: ['tags'] },
-      { temperature: 0.2, maxTokens: 80 });
+      `Someone wrote this on a forum:\n"""${clip(text, 1500)}"""\n\ntags: 1 to 3 topics this shows they are interested in, as short lowercase tags (1-3 words) like "mechanical keyboards", "nba", "sourdough". Prefer specific, reusable topics. If one of these existing tags fits, reuse it exactly: ${known || '(none yet)'}\nentities: real specific things it names (shows, games, people, teams, products, places), written as Wikipedia article titles with a hint in brackets when needed, e.g. "Monster (manga)". Empty list if none.`,
+      { type: 'object', properties: { tags: { type: 'array', items: { type: 'string' } }, entities: { type: 'array', items: { type: 'string' } } }, required: ['tags', 'entities'] },
+      { temperature: 0.2, maxTokens: 140 });
     const tags = (res.tags || []).map(normTag).filter(Boolean).slice(0, 3);
     for (const t of tags) this.bump(t, weight, postId && !commentId ? 'post' : 'comment');
     const post = postId && this.store.postById.get(postId);
+    if (post && this.s.facts !== false && (res.entities || []).length) {
+      const have = new Set((post.facts || []).map(f => f.title));
+      const add = (await factsFor(res.entities)).filter(f => !have.has(f.title));
+      post.facts = [...(post.facts || []), ...add].slice(0, 4);
+      this.store.save();
+    }
     if (post && !commentId) {
       post.tags = [...new Set([...(post.tags || []), ...tags])];
       const sub = this.d.subs[post.sub];
@@ -275,6 +297,32 @@ class Engine extends EventEmitter {
   }
 
   // ---------- writing ----------
+  // Draft -> lint -> rubric judge -> rewrite with the editor's note. Returns the first draft that
+  // passes, or (if mustReturn) the best one, or null so weak background content is just dropped.
+  async drafted(kind, { write, lintCtx, judgeCtx, mustReturn }) {
+    const strict = this.s.quality !== false;
+    let feedback = '', best = null;
+    for (let i = 0; i < (strict ? (mustReturn ? 2 : 3) : 1); i++) {
+      const draft = await write(feedback);
+      if (!draft) { feedback = 'it came out empty'; continue; }
+      if (!strict) return draft;
+      const problems = rubric.lint(kind, draft, lintCtx());
+      if (problems.length) {
+        if (!best) best = { draft, avg: 0 };
+        feedback = problems.join('; ');
+        continue;
+      }
+      const g = await rubric.judge(this.llm, kind, draft, judgeCtx());
+      draft.grade = g;
+      if (g.pass) return draft;
+      if (!best || g.avg > best.avg) best = { draft, avg: g.avg };
+      feedback = g.fix || `scored too low (${Object.entries(g.scores).map(([k, v]) => k + ' ' + v).join(', ')})`;
+    }
+    if (best && (mustReturn || best.avg >= 3.2)) return best.draft;
+    console.log(`dropped a ${kind} that failed the rubric: ${feedback}`);
+    return null;
+  }
+
   async writeThread(job = {}) {
     const sub0 = job.sub && this.d.subs[job.sub];
     const topic = job.topic || (sub0 ? ((sub0.tags || [])[0] || sub0.name.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase()) : this.pickTopic());
@@ -285,33 +333,52 @@ class Engine extends EventEmitter {
       news = await feeds.headline(topic, this.s.feeds || [], this.d.seenNews).catch(() => null);
       if (!news) { kind = 'discussion'; kindDesc = THREAD_KINDS[1][2]; }
     }
-    const author = username(topic);
+    const author = await this.names.get(sub.name, topic);
     const persona = pick(PERSONAS);
     this.setStatus({ state: 'writing', what: 'thread', sub: sub.name, author });
 
-    const recent = this.d.posts.filter(p => p.sub === sub.name).slice(-12).map(p => '- ' + p.title).join('\n');
+    const recentTitles = this.d.posts.filter(p => p.sub === sub.name).slice(-15).map(p => p.title);
     const needAbout = !sub.about;
-    const props = { title: { type: 'string' }, body: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } } };
-    const required = ['title', 'body', 'tags'];
+    const props = { title: { type: 'string' }, body: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } }, entities: { type: 'array', items: { type: 'string' } } };
+    const required = ['title', 'body', 'tags', 'entities'];
     if (needAbout) { props.about = { type: 'string' }; required.push('about'); }
+    let facts = [];
+    const head = () => {
+      let t = `Community: s/${sub.name}${sub.about ? ' (' + sub.about + ')' : ''}\nTopic: ${topic}\n`;
+      if (news) t += `Real headline being shared:\nTitle: ${news.title}\nSource: ${news.source || 'unknown'}\n${news.desc ? 'Snippet: ' + clip(news.desc, 400) + '\n' : ''}`;
+      return t + factsBlock(facts);
+    };
 
-    let prompt = `Community: s/${sub.name}${sub.about ? ' (' + sub.about + ')' : ''}\nTopic: ${topic}\nPost type: ${kind}: ${kindDesc}\nYou are ${persona}.\n`;
-    if (news) {
-      prompt += `\nReal headline to share:\nTitle: ${news.title}\nSource: ${news.source || 'unknown'}\n${news.desc ? 'Snippet: ' + clip(news.desc, 400) + '\n' : ''}Title the post like a redditor sharing a link (usually the headline as-is, sometimes with a short take). Body: empty, or one or two lines of your own reaction. Do not invent facts beyond the headline.\n`;
-    }
-    if (recent) prompt += `\nRecent posts here, don't repeat them:\n${recent}\n`;
-    prompt += `\nReturn JSON: title (under 120 characters), body (can be empty for link posts and shower thoughts), tags (2-4 short lowercase topics)${needAbout ? `, about (one short line describing what s/${sub.name} is for)` : ''}.`;
-
-    const res = await this.llm.json(SYSTEM, prompt, { type: 'object', properties: props, required }, { maxTokens: kind === 'story' || kind === 'rant' ? 900 : 600 });
-    const title = clip((res.title || '').replace(/^["']|["']$/g, '').trim(), 300);
-    if (!title) throw new Error('empty title');
-    if (needAbout && res.about) sub.about = clip(res.about.trim(), 160);
+    const draft = await this.drafted('thread', {
+      mustReturn: !!job.urgent,
+      lintCtx: () => ({ recentTitles }),
+      judgeCtx: () => head(),
+      write: async feedback => {
+        let prompt = head() + `Post type: ${kind}: ${kindDesc}\nYou are ${persona}.\n`;
+        if (news) prompt += `Title the post like a redditor sharing a link (usually the headline as-is, sometimes with a short take). Body: empty, or one or two lines of your own reaction. Do not invent facts beyond the headline.\n`;
+        if (recentTitles.length) prompt += `\nRecent posts here, don't repeat them:\n${recentTitles.map(t => '- ' + t).join('\n')}\n`;
+        prompt += '\n' + rubric.brief('thread');
+        if (feedback) prompt += `\nYour last draft was rejected by the editor: ${feedback}\nWrite a new, better one.\n`;
+        prompt += `\nReturn JSON: title (under 120 characters, written like a sentence, not Title Case), body (can be empty for link posts and shower thoughts), tags (2-4 short lowercase topics), entities (real specific things the post names, as Wikipedia article titles with a hint in brackets when needed, e.g. "Berserk (manga)"; [] if none)${needAbout ? `, about (one short line describing what s/${sub.name} is for)` : ''}.`;
+        const res = await this.llm.json(SYSTEM, prompt, { type: 'object', properties: props, required }, { maxTokens: kind === 'story' || kind === 'rant' ? 900 : 600 });
+        const title = clip((res.title || '').replace(/^["']|["']$/g, '').trim(), 300);
+        if (!title) return null;
+        if (this.s.facts !== false && (res.entities || []).length) {
+          const more = await factsFor(res.entities);
+          for (const f of more) if (!facts.some(x => x.title === f.title)) facts.push(f);
+          facts = facts.slice(0, 4);
+        }
+        return { title, body: (res.body || '').trim(), tags: res.tags || [], about: res.about };
+      },
+    });
+    if (!draft) return null;
+    if (needAbout && draft.about) sub.about = clip(draft.about.trim(), 160);
     const now = Date.now();
     const post = this.store.addPost({
-      id: this.store.id('p'), sub: sub.name, author, title,
-      body: (res.body || '').trim(),
+      id: this.store.id('p'), sub: sub.name, author, title: draft.title, body: draft.body,
       link: news ? news.link : null, source: news ? news.source : null, snippet: news ? clip(news.desc, 400) : null,
-      tags: [...new Set([normTag(topic), ...(res.tags || []).map(normTag).filter(Boolean)])].slice(0, 5),
+      tags: [...new Set([normTag(topic), ...draft.tags.map(normTag).filter(Boolean)])].slice(0, 5),
+      facts, grade: draft.grade ? draft.grade.scores : null,
       kind, created: now, q: qPost(!!news), userVote: 0,
     });
     if (news) this.d.seenNews[news.link] = now;
@@ -328,7 +395,7 @@ class Engine extends EventEmitter {
     return chain;
   }
 
-  async writeComment({ postId, parentId, author: forced }) {
+  async writeComment({ postId, parentId, author: forced, urgent }) {
     const post = this.store.postById.get(postId);
     if (!post) return;
     const parent = parentId ? this.store.commentById.get(parentId) : null;
@@ -336,42 +403,55 @@ class Engine extends EventEmitter {
     const me = this.d.me.name;
     const sub = this.d.subs[post.sub] || { name: post.sub };
     const opName = post.mine ? me : post.author;
-    const author = forced || username(post.tags && post.tags[0]);
+    const author = forced || await this.names.get(sub.name, (post.tags && post.tags[0]) || sub.name);
     const isOP = author === post.author && !post.mine;
     const persona = pick(PERSONAS);
     let stance = pickW(STANCES);
     const length = pickW(LENGTHS);
     if (isOP) stance = pick(['reply as the OP: thank them, answer, or push back', 'reply as the OP with a bit more context about your situation', 'reply as the OP, a short reaction']);
+    if (parent && parent.mine && forced) stance = pick(['answer them directly and keep the conversation going', 'push back on what they said', 'answer, then ask them something back', 'react to what they said, briefly']);
     this.setStatus({ state: 'writing', what: 'comment', sub: sub.name, author, postId });
 
-    let prompt = `Community: s/${sub.name}\nThread by u/${opName}: "${post.title}"\n`;
-    if (post.body) prompt += `${clip(post.body, 1400)}\n`;
-    if (post.link) prompt += `(Link post: ${post.source || ''} article. ${post.snippet ? 'Snippet: ' + clip(post.snippet, 300) : ''})\n`;
+    const name = c => c.mine ? me : c.author;
     const all = this.store.commentsOf(postId).filter(c => !c.deleted);
+    const siblings = all.filter(c => (c.parentId || null) === (parentId || null)).map(c => c.body);
+    let context = `Community: s/${sub.name}\nThread by u/${opName}: "${post.title}"\n`;
+    if (post.body) context += `${clip(post.body, 1400)}\n`;
+    if (post.link) context += `(Link post: ${post.source || ''} article. ${post.snippet ? 'Snippet: ' + clip(post.snippet, 300) : ''})\n`;
+    context += factsBlock(post.facts);
     const tops = all.filter(c => !c.parentId && c.id !== parentId).slice(-6);
-    if (tops.length) prompt += `\nOther comments already in the thread (don't repeat them):\n${tops.map(c => `- u/${c.author}: ${clip(c.body, 160)}`).join('\n')}\n`;
+    if (tops.length) context += `\nOther comments already in the thread:\n${tops.map(c => `- u/${name(c)}: ${clip(c.body, 160)}`).join('\n')}\n`;
     if (parent) {
       const chain = this.chainOf(parent);
-      prompt += `\nYou are replying in this comment chain:\n${chain.map((c, i) => `${'  '.repeat(i)}u/${c.author}: ${clip(c.body, 500)}`).join('\n')}\n\nWrite your reply to u/${parent.author}'s last comment.\n`;
-    } else {
-      prompt += `\nWrite a top-level comment on the thread.\n`;
+      context += `\nComment chain being replied to:\n${chain.map((c, i) => `${'  '.repeat(i)}u/${name(c)}: ${clip(c.body, 500)}`).join('\n')}\n`;
     }
-    prompt += `You are ${isOP ? `u/${author}, the OP of this thread` : persona}.\nYour angle: ${stance}.\nLength: ${length}.\nWrite only your own new words. Never quote or copy the post or other comments.\nReturn JSON: {"body": "..."}`;
 
-    const res = await this.llm.json(SYSTEM, prompt,
-      { type: 'object', properties: { body: { type: 'string' } }, required: ['body'] },
-      { maxTokens: length.startsWith('a long') ? 700 : 350 });
-    let body = (res.body || '').trim()
-      .replace(/^(u\/[\w-]+|@[\w-]+)[:,]\s*/i, '')
-      .replace(/^"([\s\S]*)"$/, '$1').trim();
-    for (const src of [post.body, parent && parent.body, post.title]) {
-      if (src && src.length > 40 && body.includes(src.slice(0, 60))) body = body.replace(src, '').replace(src.slice(0, 60), '').replace(/^\s*>[^\n]*\n?/gm, '').trim();
-    }
-    if (body.length < 2) throw new Error('empty comment');
+    const draft = await this.drafted('comment', {
+      mustReturn: !!urgent,
+      lintCtx: () => ({ postBody: post.body, parentBody: parent && parent.body, siblings, length }),
+      judgeCtx: () => context + (parent ? `\nThe draft replies to u/${name(parent)}'s last comment.` : '\nThe draft is a top-level comment.'),
+      write: async feedback => {
+        let prompt = context + (parent ? `\nWrite your reply to u/${name(parent)}'s last comment.\n` : `\nWrite a top-level comment on the thread.\n`);
+        prompt += `You are ${isOP ? `u/${author}, the OP of this thread` : persona}.\nYour angle: ${stance}.\nLength: ${length}.\nWrite only your own new words. Never quote or copy the post or other comments.\n`;
+        prompt += rubric.brief('comment');
+        if (feedback) prompt += `\nYour last draft was rejected by the editor: ${feedback}\nWrite a new, better one.\n`;
+        prompt += `Return JSON: {"body": "..."}`;
+        const res = await this.llm.json(SYSTEM, prompt,
+          { type: 'object', properties: { body: { type: 'string' } }, required: ['body'] },
+          { maxTokens: length.startsWith('a long') ? 700 : 350 });
+        const body = (res.body || '').trim()
+          .replace(/^(u\/[\w-]+|@[\w-]+)[:,]\s*/i, '')
+          .replace(/^"([\s\S]*)"$/, '$1').trim();
+        return body.length >= 2 ? { body } : null;
+      },
+    });
+    if (!draft) return null;
+    const body = draft.body;
 
     const c = this.store.addComment({
       id: this.store.id('c'), postId, parentId: parentId || null, author, body,
       created: Date.now(), q: qComment(!parentId), userVote: 0, op: author === opName,
+      grade: draft.grade ? draft.grade.scores : null,
     });
     this.emit('comment', c);
 
@@ -440,13 +520,13 @@ class Engine extends EventEmitter {
     const now = Date.now();
     const post = this.store.postById.get(c.postId);
     const parent = c.parentId && this.store.commentById.get(c.parentId);
-    if (parent && !parent.mine && rand() < 0.75) {
-      this.urgent.push({ type: 'reply', postId: c.postId, parentId: c.id, author: parent.author, due: now + num(5, 25) * 1000 });
-    } else if (!parent && post && !post.mine && rand() < 0.6) {
-      this.urgent.push({ type: 'reply', postId: c.postId, parentId: c.id, author: post.author, due: now + num(6, 30) * 1000 });
-    }
-    if (rand() < 0.7) this.urgent.push({ type: 'reply', postId: c.postId, parentId: c.id, due: now + num(10, 60) * 1000 });
-    if (rand() < 0.3) this.urgent.push({ type: 'reply', postId: c.postId, parentId: c.id, due: now + num(60, 240) * 1000 });
+    // whoever you answered always answers back
+    if (parent && !parent.mine) this.urgent.push({ type: 'reply', postId: c.postId, parentId: c.id, author: parent.author, due: now + num(3, 10) * 1000 });
+    else if (!parent && post && !post.mine) this.urgent.push({ type: 'reply', postId: c.postId, parentId: c.id, author: post.author, due: now + num(3, 10) * 1000 });
+    else this.urgent.push({ type: 'reply', postId: c.postId, parentId: c.id, due: now + num(5, 15) * 1000 });
+    // and sometimes other people pile on
+    if (rand() < 0.45) this.urgent.push({ type: 'reply', postId: c.postId, parentId: c.id, due: now + num(25, 90) * 1000 });
+    if (rand() < 0.2) this.urgent.push({ type: 'reply', postId: c.postId, parentId: c.id, due: now + num(90, 300) * 1000 });
     if (c.body.length > 30) this.jobs.push({ type: 'extract', learning: true, text: c.body, postId: c.postId, commentId: c.id, weight: 1 });
     this.wake();
   }

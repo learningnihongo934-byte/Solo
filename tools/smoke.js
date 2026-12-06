@@ -22,23 +22,25 @@ const { Engine } = require('../src/main/engine');
   const t0 = Date.now();
   const lap = label => console.log(`  (${label}: ${((Date.now() - t0) / 1000).toFixed(1)}s)`);
 
-  for (const kind of ['question', 'news', 'hot take']) {
+  for (const kind of (process.env.KINDS || 'question,news,hot take').split(',')) {
     const p = await engine.writeThread({ topic, kind });
-    console.log(`\n[${p.kind}] s/${p.sub} u/${p.author}\n# ${p.title}\n${p.body}${p.link ? '\n-> ' + p.link + ' (' + p.source + ')' : ''}`);
+    if (!p) { console.log('\n[' + kind + '] dropped by the rubric'); continue; }
+    console.log(`\n[${p.kind}] s/${p.sub} u/${p.author}  grade ${JSON.stringify(p.grade)}\n# ${p.title}\n${p.body}${p.link ? '\n-> ' + p.link + ' (' + p.source + ')' : ''}\nfacts: ${(p.facts || []).map(f => f.title).join(', ') || '-'}`);
     lap('thread');
   }
   const post = store.data.posts[0];
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 2; i++) {
     const c = await engine.writeComment({ postId: post.id });
-    console.log(`\n  u/${c.author}: ${c.body}`);
+    console.log(c ? `\n  u/${c.author} ${JSON.stringify(c.grade)}: ${c.body}` : '\n  (comment dropped by the rubric)');
     lap('comment');
   }
-  const mine = store.addComment({ id: store.id('c'), postId: post.id, parentId: store.data.comments[0].id, author: 'tester', mine: true, body: 'honestly I think lubing switches is overrated, I can barely hear a difference', created: Date.now(), q: 3, userVote: 0 });
-  const r = await engine.writeComment({ postId: post.id, parentId: mine.id });
+  const mine = store.addComment({ id: store.id('c'), postId: post.id, parentId: (store.data.comments[0] || {}).id || null, author: 'tester', mine: true, body: process.argv[3] || 'really? I heard Monster is way longer than Berserk though', created: Date.now(), q: 3, userVote: 0 });
+  const r = await engine.writeComment({ postId: post.id, parentId: mine.id, author: (store.data.comments[0] || store.data.posts[0]).author, urgent: true });
   console.log(`\n  u/tester: ${mine.body}\n    u/${r.author}: ${r.body}`);
   lap('reply');
   await engine.extract({ text: mine.body, postId: post.id, commentId: mine.id, weight: 1 });
   console.log('\ninterests:', Object.keys(store.data.interests).join(', '));
+  console.log('sample names:', [...engine.names.pools.values()].flat().slice(0, 12).join(', '));
   console.log('inbox items:', store.data.inbox.length, '| subs:', Object.keys(store.data.subs).join(', '));
   store.flush();
   fs.rmSync(dir, { recursive: true, force: true });

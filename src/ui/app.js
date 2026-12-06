@@ -57,6 +57,7 @@ function statusText(st) {
     case 'pulling': return ['Downloading model…', 'writing'];
     case 'paused': return ['AI users paused', ''];
     case 'error': return ['Retrying…', 'bad'];
+    case 'waiting': return [st.message || 'Waiting', ''];
     case 'setup': return ['Waiting for setup', ''];
     default: return ['Everyone is reading', ''];
   }
@@ -192,7 +193,7 @@ function sideSub(sub, info) {
   return `<div class="card box">
     <h3>s/${esc(sub)}</h3>
     <p>${esc(info.about || 'A community about ' + (tag || sub) + '.')}</p>
-    <div class="row"><div><b>${fmt(info.posts || 0)}</b><span>threads</span></div><div><b>${new Date(info.created || Date.now()).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}</b><span>created</span></div></div>
+    <div class="row"><div><b>${fmt(info.posts || 0)}</b><span>${(info.posts || 0) === 1 ? 'thread' : 'threads'}</span></div><div><b>${new Date(info.created || Date.now()).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}</b><span>created</span></div></div>
     <a class="btn" href="#/submit?sub=${encodeURIComponent(sub)}">Create post</a>
     <button class="btn soft" data-nudge="${esc(sub)}">Get a new thread now</button>
     ${it ? `<button class="btn soft" data-mute="${esc(tag)}">${it.muted ? 'Unmute' : 'Mute'} this topic</button>` : ''}
@@ -553,6 +554,9 @@ async function renderSettings() {
       <div id="pullBox" ${ol.pulling ? '' : 'hidden'}><div class="hint" id="pullText">${ol.pulling ? esc(ol.pulling.status) : ''}</div><div class="progress"><div id="pullBar" style="width:${ol.pulling ? ol.pulling.pct : 0}%"></div></div></div>
       <div class="opt"><div class="t">How busy is the board<small>Relaxed is about one thing every 2–3 minutes, Busy is constant.</small></div>${seg('pace', [['relaxed', 'Relaxed'], ['normal', 'Normal'], ['busy', 'Busy']])}</div>
       <div class="opt"><div class="t">When the window is closed<small>Solo keeps running in the menu bar.</small></div>${seg('hiddenPace', [['slower', 'Slow down'], ['same', 'Same pace']])}</div>
+      <div class="opt"><div class="t">Anti-lag<small>Same model, gentler on your Mac: breaks between AI calls, smaller GPU bursts, fewer CPU threads, lower priority for Ollama, and backing off when the Mac is hot or busy. Max smooth also waits until you stop typing. Replies to you still come quickly.</small></div>${seg('antiLag', [['off', 'Off'], ['balanced', 'Balanced'], ['max', 'Max smooth']])}</div>
+      <div class="opt"><div class="t">Quality check<small>Every post and comment is graded on a rubric (human, specific, engages, accurate, fresh) and rewritten until it passes. Slower but much less slop.</small></div>${sw('quality', s.quality !== false)}</div>
+      <div class="opt"><div class="t">Look up facts<small>Checks the real shows, games, players and products a thread mentions on Wikipedia, so the AIs stop making things up.</small></div>${sw('facts', s.facts !== false)}</div>
       <div class="opt"><div class="t">Pause everyone<small>No new posts or comments until you resume.</small></div>${sw('paused', s.paused)}</div>
       <div class="opt"><div class="t">Ollama address</div><input type="text" id="url" value="${esc(s.ollamaUrl)}" style="width:240px"></div>
     </div>

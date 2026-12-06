@@ -1,0 +1,38 @@
+// Ground threads in real facts: look up the real things a thread names (shows, games, players,
+// products) on Wikipedia, so the AI users stop making up episode counts and stats.
+const cache = new Map(); // query -> { title, text, url } | null
+
+async function lookup(query) {
+  const key = query.toLowerCase().trim();
+  if (cache.has(key)) return cache.get(key);
+  const url = 'https://en.wikipedia.org/w/api.php?action=query&format=json&generator=search&gsrlimit=1' +
+    '&prop=extracts|info&inprop=url&exintro=1&explaintext=1&exchars=1400&redirects=1&gsrsearch=' + encodeURIComponent(query);
+  let hit = null;
+  try {
+    const r = await fetch(url, { headers: { 'User-Agent': 'Solo/1.0 (local desktop app)' }, signal: AbortSignal.timeout(8000) });
+    const j = await r.json();
+    const page = j.query && Object.values(j.query.pages || {})[0];
+    if (page && page.extract && !/may refer to:/.test(page.extract)) {
+      hit = { title: page.title, text: page.extract.replace(/\s+/g, ' ').trim(), url: page.fullurl };
+    }
+  } catch { /* offline: no facts, the rubric still asks for caution */ }
+  cache.set(key, hit);
+  return hit;
+}
+
+// entities: ["Monster (manga)", "Berserk (manga)"] -> [{ title, text, url }]
+async function factsFor(entities, max = 3) {
+  const out = [];
+  for (const e of [...new Set((entities || []).map(s => String(s).trim()).filter(Boolean))].slice(0, max)) {
+    const f = await lookup(e);
+    if (f && !out.some(x => x.title === f.title)) out.push(f);
+  }
+  return out;
+}
+
+function factsBlock(facts) {
+  if (!facts || !facts.length) return '';
+  return `\nFacts from Wikipedia (true; don't contradict them):\n${facts.map(f => `- ${f.title}: ${f.text.slice(0, 700)}`).join('\n')}\n`;
+}
+
+module.exports = { factsFor, factsBlock };

@@ -9,6 +9,9 @@ const DEFAULT_SETTINGS = {
   pace: 'normal',          // relaxed | normal | busy
   hiddenPace: 'slower',    // same | slower  (when the window is closed)
   news: true,              // pull real headlines from RSS for some threads
+  facts: true,             // look up real things on Wikipedia so the AIs get facts right
+  antiLag: 'balanced',     // off | balanced | max  (src/main/guard.js)
+  quality: true,           // every post and comment must pass the rubric (src/main/rubric.js)
   feeds: [],               // [{ url, tag }] extra RSS feeds
   openAtLogin: false,
   notify: true,

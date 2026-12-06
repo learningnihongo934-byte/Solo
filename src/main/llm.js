@@ -5,8 +5,10 @@ const fs = require('fs');
 const OLLAMA_BINS = ['/usr/local/bin/ollama', '/opt/homebrew/bin/ollama', '/Applications/Ollama.app/Contents/Resources/ollama'];
 
 class LLM {
-  constructor(getSettings) {
+  constructor(getSettings, guard) {
     this.getSettings = getSettings;
+    this.guard = guard || null;
+    this.urgent = false;
     this.pulling = null;
   }
   get url() { return this.getSettings().ollamaUrl.replace(/\/$/, ''); }
@@ -79,11 +81,15 @@ class LLM {
       format: schema,
       keep_alive: '10m',
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-      options: { temperature, top_p: 0.95, repeat_penalty: 1.08, num_predict: maxTokens, num_ctx: 6144 },
+      options: { temperature, top_p: 0.95, repeat_penalty: 1.08, num_predict: maxTokens, num_ctx: 6144, ...(this.guard ? this.guard.options() : {}) },
     };
-    const r = await fetch(this.url + '/api/chat', {
-      method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(180000),
-    });
+    if (this.guard) await this.guard.before(this.urgent);
+    let r;
+    try {
+      r = await fetch(this.url + '/api/chat', {
+        method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(240000),
+      });
+    } finally { if (this.guard) this.guard.after(); }
     if (!r.ok) throw new Error(`ollama ${r.status}: ${(await r.text()).slice(0, 200)}`);
     const j = await r.json();
     let text = (j.message && j.message.content) || '';
