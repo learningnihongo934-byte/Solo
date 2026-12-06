@@ -195,6 +195,17 @@ function install(Engine) {
     };
     for (const c of res.comments || []) walk(c, null);
 
+    // fact check the whole burst in one call; wrong comments are dropped (their replies go with them below)
+    if (this.s.facts !== false && out.length) {
+      try {
+        const have = (post.facts = post.facts || []);
+        for (const f of await require('./facts').factsInText(out.map(o => o.body).join('\n'), have)) if (have.length < 5) have.push(f);
+        const fc = await rubric.factCheck(this.llm, out.map(o => String(o.body || '')), have);
+        for (const k of fc.bad) out[k].body = '';
+        if (fc.bad.length) console.log(`crowd: dropped ${fc.bad.length} comment(s) with wrong facts: ${fc.why}`);
+      } catch { /* offline: keep going */ }
+    }
+
     // turn the list into real comments, oldest first; drop slop and anything replying to a dropped comment
     const byLabel = new Map([...label].map(([id, l]) => [l, id]));
     const made = [];

@@ -101,4 +101,19 @@ function brief(kind) {
   return `It will be graded on this rubric and rejected if it fails:\n${rubricText(kind)}\n`;
 }
 
-module.exports = { lint, judge, brief, CRITERIA };
+// ---------- stage 3: fact check ----------
+// texts: drafts to check; facts: Wikipedia notes. Returns the indexes of texts that get a real thing wrong.
+async function factCheck(llm, texts, facts) {
+  if (!facts || !facts.length || !texts.length) return { bad: [], why: '' };
+  const notes = facts.map(f => `- ${f.title}${f.desc ? ' (' + f.desc + ')' : ''}: ${f.text.slice(0, 900)}`).join('\n');
+  const list = texts.map((t, i) => `[${i + 1}] ${String(t).slice(0, 900)}`).join('\n\n');
+  const r = await llm.json(
+    'You are a fact checker for a forum. You compare posts against reference notes from Wikipedia and flag real factual mistakes. Reply with JSON only.',
+    `Reference notes (true):\n${notes}\n\nPosts:\n${list}\n\nFor each post, does it say something about the things in the notes that is false or clearly not what the notes describe? That includes a wrong plot, premise, genre, main character, setting, creator, team, year or number. Opinions, jokes and personal stories are fine. Being vague is fine. Only flag clear mistakes.\nReturn {"wrong": [{"n": post number, "why": "the false claim and what's true, one short line"}]} with [] if none are wrong.`,
+    { type: 'object', properties: { wrong: { type: 'array', maxItems: 12, items: { type: 'object', properties: { n: { type: 'integer' }, why: { type: 'string', maxLength: 200 } }, required: ['n', 'why'] } } }, required: ['wrong'] },
+    { temperature: 0, maxTokens: 260 });
+  const wrong = (r.wrong || []).filter(w => w.n >= 1 && w.n <= texts.length && String(w.why || '').trim());
+  return { bad: [...new Set(wrong.map(w => w.n - 1))], why: wrong.map(w => w.why.trim()).join('; ') };
+}
+
+module.exports = { lint, judge, brief, factCheck, CRITERIA };

@@ -2,7 +2,7 @@
 // local model, and learns what you like from your posts, comments and votes.
 const { EventEmitter } = require('events');
 const { Names } = require('./names');
-const { factsFor, factsBlock } = require('./facts');
+const { factsFor, factsBlock, factsInText } = require('./facts');
 const rubric = require('./rubric');
 const feeds = require('./feeds');
 const crowd = require('./crowd');
@@ -367,13 +367,23 @@ class Engine extends EventEmitter {
   // ---------- writing ----------
   // Draft -> lint -> rubric judge -> rewrite with the editor's note. Returns the first draft that
   // passes, or (if mustReturn) the best one, or null so weak background content is just dropped.
-  async drafted(kind, { write, lintCtx, judgeCtx, mustReturn }) {
+  async drafted(kind, { write, lintCtx, judgeCtx, mustReturn, facts }) {
     const strict = this.s.quality !== false;
     let feedback = '', best = null;
-    for (let i = 0; i < (strict ? (mustReturn ? 2 : 3) : 1); i++) {
+    for (let i = 0; i < (strict ? 3 : 1); i++) {
       let draft = null;
       try { draft = await write(feedback); } catch (e) { feedback = 'the last draft broke (' + String(e.message).slice(0, 60) + '), keep it shorter'; continue; }
       if (!draft) { feedback = 'it came out empty'; continue; }
+      // facts: shows, games and people the draft names get looked up, and a draft that gets one wrong never posts
+      if (facts && this.s.facts !== false) {
+        const have = facts();
+        const text = `${draft.title || ''}\n${draft.body || ''}\n${draft.meme ? draft.meme.alt : ''}\n${draft.shot ? draft.shot.alt : ''}`;
+        try {
+          for (const f of await factsInText(text, have)) if (have.length < 5) have.push(f);
+          const fc = await rubric.factCheck(this.llm, [text], have);
+          if (fc.bad.length) { feedback = 'it gets a real fact wrong: ' + fc.why + '. Fix it or leave that detail out'; continue; }
+        } catch { /* offline or the check broke: the judge still grades accuracy */ }
+      }
       if (!strict) return draft;
       const problems = rubric.lint(kind, draft, lintCtx());
       if (problems.length) {
@@ -427,6 +437,7 @@ class Engine extends EventEmitter {
 
     const draft = await this.drafted('thread', {
       mustReturn: !!job.urgent,
+      facts: () => facts,
       lintCtx: () => ({ recentTitles }),
       judgeCtx: () => head(),
       write: async feedback => {
@@ -537,6 +548,7 @@ class Engine extends EventEmitter {
 
     const draft = await this.drafted('comment', {
       mustReturn: !!urgent,
+      facts: () => (post.facts = post.facts || []),
       lintCtx: () => ({ postBody: post.body, parentBody: parent && parent.body, siblings, length }),
       judgeCtx: () => context + (parent ? `\nThe draft replies to u/${name(parent)}'s last comment.` : '\nThe draft is a top-level comment.'),
       write: async feedback => {
