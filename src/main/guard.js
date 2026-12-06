@@ -9,7 +9,7 @@ const { execFile } = require('child_process');
 
 const MODES = {
   off:      { gap: 0,    batch: 512, threads: 0,    nice: 0,  bg: false, idleWait: 0,     loadMax: 99 },
-  balanced: { gap: 1500, batch: 128, threads: 0.5,  nice: 10, bg: false, idleWait: 0,     loadMax: 0.9 },
+  balanced: { gap: 1500, batch: 128, threads: 0.5,  nice: 10, bg: false, idleWait: 0,     loadMax: 1.3 },
   max:      { gap: 4000, batch: 64,  threads: 0.35, nice: 15, bg: true,  idleWait: 20000, loadMax: 0.7 },
 };
 const sleep = ms => new Promise(r => setTimeout(r, ms));

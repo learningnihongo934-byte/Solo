@@ -25,13 +25,28 @@ function score(x, tau) {
   const age = Date.now() - x.created;
   return Math.round(x.q * (1 - Math.exp(-age / tau))) + (x.userVote || 0) + (x.mine ? 1 : 0);
 }
+const FLAIRS = { question: 'Question', discussion: 'Discussion', story: 'Story', 'hot take': 'Hot take', recommendation: 'Recommendation', news: 'News', 'shower thought': 'Shower thought', rant: 'Rant', poll: 'Poll' };
+function ratio(x) {
+  const h = [...x.id].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) | 0, 7) >>> 0;
+  return x.q < 0 ? 28 + h % 30 : x.q < 20 ? 72 + h % 20 : 86 + h % 13;
+}
+function pollView(p, s) {
+  if (!p.poll) return null;
+  const total = Math.max(2, Math.round(Math.abs(s) * 1.6 + store.commentsOf(p.id).length * 2));
+  const sum = p.poll.options.reduce((a, o) => a + o.w, 0);
+  const options = p.poll.options.map((o, i) => ({ text: o.text, votes: Math.round(total * o.w / sum) + (p.poll.choice === i ? 1 : 0) }));
+  return { options, choice: p.poll.choice, total: options.reduce((a, o) => a + o.votes, 0) };
+}
 function postView(p) {
   const cs = store.commentsOf(p.id);
+  const sc = score(p, TAU_POST);
   return {
+    flair: p.flair || FLAIRS[p.kind] || null, thumb: p.thumb || null, ratio: ratio(p), poll: pollView(p, sc),
+    saved: !!(d().saved || {})[p.id], edited: p.edited || null,
     id: p.id, sub: p.sub, author: p.mine ? d().me.name : p.author, title: p.title, body: p.body,
     link: p.link, source: p.source, kind: p.kind, created: p.created, tags: p.tags || [],
-    score: score(p, TAU_POST), userVote: p.userVote || 0, mine: !!p.mine,
-    comments: cs.filter(c => !c.deleted).length,
+    score: sc, userVote: p.userVote || 0, mine: !!p.mine,
+    comments: cs.filter(c => !c.deleted && !c.mod).length,
     youCommented: cs.some(c => c.mine),
   };
 }
@@ -39,7 +54,7 @@ function commentView(c) {
   return {
     id: c.id, postId: c.postId, parentId: c.parentId, author: c.deleted ? '[deleted]' : (c.mine ? d().me.name : c.author),
     body: c.body, created: c.created, score: score(c, TAU_COMMENT), userVote: c.userVote || 0,
-    mine: !!c.mine, op: !!c.op, deleted: !!c.deleted,
+    mine: !!c.mine, op: !!c.op, deleted: !!c.deleted, mod: !!c.mod, sticky: !!c.sticky, edited: c.edited || null,
   };
 }
 function hot(p) {
@@ -63,8 +78,10 @@ const api = {
     return {
       me: d().me, settings: d().settings, status: engine.status,
       unread: d().inbox.filter(i => !i.read).length,
+      chatUnread: chatUnread(),
       subs: api.subs(), interestMap, topInterests,
       counts: { posts: d().posts.length, comments: d().comments.length, strangers: strangers.size },
+      recent: Object.entries(d().visits || {}).sort((a, b) => b[1] - a[1]).map(([id]) => store.postById.get(id)).filter(Boolean).slice(0, 5).map(postView),
     };
   },
   nudge({ sub } = {}) {
@@ -82,20 +99,53 @@ const api = {
       .map(s => ({ name: s.name, about: s.about, created: s.created, mine: !!s.mine, tags: s.tags || [], posts: counts[s.name] || 0, weight: w(s) }))
       .sort((a, b) => b.weight - a.weight || b.posts - a.posts);
   },
-  feed({ sub, sort = 'hot', author, q, limit = 30, offset = 0 } = {}) {
+  feed({ sub, sort = 'hot', author, q, flair, mode, limit = 30, offset = 0 } = {}) {
     let list = d().posts;
+    const hidden = d().hidden || {};
+    if (mode === 'saved') list = list.filter(p => (d().saved || {})[p.id]);
+    else if (!author) list = list.filter(p => !hidden[p.id]);
     if (sub) list = list.filter(p => p.sub === sub);
-    else if (!author && !q) list = list.filter(p => !mutedPost(p));
+    else if (!author && !q && mode !== 'saved') list = list.filter(p => !mutedPost(p));
+    if (flair) list = list.filter(p => (p.flair || FLAIRS[p.kind]) === flair);
     if (author) list = list.filter(p => (p.mine ? d().me.name : p.author) === author);
     if (q) { const s = q.toLowerCase(); list = list.filter(p => (p.title + ' ' + (p.body || '') + ' ' + p.sub).toLowerCase().includes(s)); }
-    const key = sort === 'new' ? p => p.created : sort === 'top' ? p => score(p, TAU_POST) : hot;
+    // Home is "for you": hot, boosted by how much you like each thread's topics. Popular is plain hot.
+    const boost = p => Math.log1p(Math.max(0, ...(p.tags || []).map(t => (d().interests[t] && d().interests[t].w) || 0))) * 0.45;
+    const key = sort === 'new' ? p => p.created : sort === 'top' ? p => score(p, TAU_POST)
+      : sort === 'rising' ? p => score(p, TAU_POST) / Math.pow((Date.now() - p.created) / 36e5 + 2, 1.5)
+      : (!sub && !author && !q && mode === 'home') ? p => hot(p) + boost(p) : hot;
     list = [...list].sort((a, b) => key(b) - key(a));
     return { total: list.length, posts: list.slice(offset, offset + limit).map(postView) };
   },
-  post(id) {
+  post(id, { visit } = {}) {
     const p = store.postById.get(id);
     if (!p) return null;
-    return { post: postView(p), comments: store.commentsOf(id).map(commentView), sub: d().subs[p.sub] || { name: p.sub } };
+    d().visits = d().visits || {};
+    const lastVisit = d().visits[id] || 0;
+    if (visit) { d().visits[id] = Date.now(); store.save(); }
+    const related = d().posts.filter(x => x.id !== id && x.sub === p.sub).sort((a, b) => hot(b) - hot(a)).slice(0, 5).map(postView);
+    return { post: postView(p), comments: store.commentsOf(id).map(commentView), sub: d().subs[p.sub] || { name: p.sub }, lastVisit, related, facts: (p.facts || []).map(f => ({ title: f.title, url: f.url })) };
+  },
+  trending() {
+    const cut = Date.now() - 864e5;
+    return d().posts.filter(p => p.created > cut && !mutedPost(p) && !(d().hidden || {})[p.id])
+      .sort((a, b) => (b.thumb ? 1 : 0) - (a.thumb ? 1 : 0) || score(b, TAU_POST) - score(a, TAU_POST)).slice(0, 4).map(postView);
+  },
+  save(id) { d().saved = d().saved || {}; if (d().saved[id]) delete d().saved[id]; else d().saved[id] = Date.now(); store.save(); return !!d().saved[id]; },
+  hide(id) { d().hidden = d().hidden || {}; if (d().hidden[id]) delete d().hidden[id]; else d().hidden[id] = Date.now(); store.save(); return !!d().hidden[id]; },
+  votePoll({ id, choice }) {
+    const p = store.postById.get(id);
+    if (!p || !p.poll || p.poll.choice != null) return null;
+    p.poll.choice = choice;
+    if (!p.mine) for (const t of p.tags || []) engine.bump(t, 0.3, 'vote');
+    store.save();
+    return postView(p).poll;
+  },
+  async bio(name) { try { return await engine.bio(name); } catch { return null; } },
+  editPost({ id, body }) {
+    const p = store.postById.get(id);
+    if (p && p.mine) { p.body = (body || '').trim(); p.edited = Date.now(); store.save(); }
+    return p && postView(p);
   },
   user(name) {
     const isMe = name === d().me.name;
@@ -105,7 +155,29 @@ const api = {
       .map(c => ({ ...commentView(c), postTitle: (store.postById.get(c.postId) || {}).title, sub: (store.postById.get(c.postId) || {}).sub }));
     const karma = posts.reduce((s, p) => s + p.score, 0) + comments.reduce((s, c) => s + c.score, 0);
     const first = Math.min(...[...posts, ...comments].map(x => x.created), Date.now());
-    return { name, isMe, posts, comments, karma, first };
+    const bio = isMe ? null : (d().bios || {})[name] || null;
+    return { name, isMe, posts, comments, karma, first, bio, postKarma: posts.reduce((s, p) => s + p.score, 0), commentKarma: comments.reduce((s, c) => s + c.score, 0) };
+  },
+  chats() {
+    return Object.values(d().chats || {}).filter(c => c.msgs.length).map(c => ({ name: c.name, unread: c.unread || 0, last: c.msgs[c.msgs.length - 1], bio: (d().bios || {})[c.name] || null }))
+      .sort((a, b) => b.last.at - a.last.at);
+  },
+  chat(name) {
+    const c = (d().chats || {})[name];
+    if (c && c.unread) { c.unread = 0; store.save(); push({ type: 'chatUnread', n: chatUnread() }); updateTray(); }
+    const typing = engine.status.state === 'writing' && engine.status.what === 'dm' && engine.status.author === name;
+    return { name, msgs: c ? c.msgs : [], typing, bio: (d().bios || {})[name] || null, known: engine.usedNames().has(name) };
+  },
+  sendDM(name, body) {
+    body = (body || '').trim();
+    if (!body) throw new Error('Empty message');
+    if (name === d().me.name) throw new Error("That's you");
+    const ch = engine.chat(name);
+    const m = { id: store.id('m'), from: 'me', body: body.slice(0, 4000), at: Date.now() };
+    ch.msgs.push(m);
+    store.save();
+    engine.onUserDM(name);
+    return m;
   },
   inbox() {
     return d().inbox.slice().reverse().slice(0, 300).map(i => {
@@ -119,7 +191,7 @@ const api = {
     for (const i of d().inbox) if (!id || i.id === id) i.read = true;
     store.save(); updateTray(); push({ type: 'unread', unread: api.state().unread });
   },
-  submitPost({ sub, newSub, title, body, link }) {
+  submitPost({ sub, newSub, title, body, link, flair, pollOptions }) {
     title = (title || '').trim();
     if (!title) throw new Error('A title is required');
     if (newSub) {
@@ -131,7 +203,8 @@ const api = {
     if (!d().subs[sub]) throw new Error('Pick a community');
     const post = store.addPost({
       id: store.id('p'), sub, author: d().me.name, mine: true, title, body: (body || '').trim(),
-      link: (link || '').trim() || null, kind: 'yours', tags: [...(d().subs[sub].tags || [])],
+      link: (link || '').trim() || null, kind: pollOptions && pollOptions.length >= 2 ? 'poll' : 'yours', flair: flair || null, tags: [...(d().subs[sub].tags || [])],
+      poll: pollOptions && pollOptions.length >= 2 ? { options: pollOptions.slice(0, 6).map(text => ({ text: String(text).slice(0, 80), w: 0.2 + Math.random() })), choice: null } : null,
       created: Date.now(), q: engine.qMine(true), userVote: 0,
     });
     engine.onUserPost(post);
@@ -252,6 +325,8 @@ ipcMain.handle('solo', async (_e, name, args) => {
   return api[name](...(args || []));
 });
 
+function chatUnread() { return Object.values(d().chats || {}).reduce((n, c) => n + (c.unread || 0), 0); }
+
 function push(ev) {
   if (win && !win.isDestroyed()) win.webContents.send('solo:event', ev);
 }
@@ -260,6 +335,17 @@ engine.on('status', st => { push({ type: 'status', status: st }); updateTray(); 
 engine.on('post', p => push({ type: 'post', post: postView(p) }));
 engine.on('comment', c => push({ type: 'comment', comment: commentView(c) }));
 engine.on('interests', () => push({ type: 'interests' }));
+engine.on('dm', ({ name, msg }) => {
+  push({ type: 'dm', name, msg });
+  push({ type: 'chatUnread', n: chatUnread() });
+  updateTray();
+  const focused = win && !win.isDestroyed() && win.isVisible() && win.isFocused();
+  if (d().settings.notify && !focused && Notification.isSupported()) {
+    const n = new Notification({ title: `u/${name}`, subtitle: 'Chat', body: msg.body.slice(0, 180) });
+    n.on('click', () => { showWindow(); push({ type: 'navigate', hash: '#/chat/' + encodeURIComponent(name) }); });
+    n.show();
+  }
+});
 engine.on('subs', () => push({ type: 'subs' }));
 engine.on('inbox', ({ item, comment, post }) => {
   const unread = d().inbox.filter(i => !i.read).length;
@@ -328,12 +414,13 @@ function updateTray() {
   if (!tray) return;
   clearTimeout(trayTimer);
   trayTimer = setTimeout(() => {
-    const unread = d().inbox.filter(i => !i.read).length;
-    tray.setTitle(unread ? ' ' + unread : '');
+    const unread = d().inbox.filter(i => !i.read).length, chats = chatUnread();
+    tray.setTitle(unread + chats ? ' ' + (unread + chats) : '');
     tray.setToolTip('Solo: ' + statusLine());
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: 'Open Solo', click: showWindow },
       { label: unread ? `Inbox (${unread} new)` : 'Inbox', click: () => { showWindow(); push({ type: 'navigate', hash: '#/inbox' }); } },
+      { label: chats ? `Chats (${chats} new)` : 'Chats', click: () => { showWindow(); push({ type: 'navigate', hash: '#/chat' }); } },
       { type: 'separator' },
       { label: statusLine(), enabled: false },
       { label: d().settings.paused ? 'Resume AI users' : 'Pause AI users', click: () => api.setSettings({ paused: !d().settings.paused }) },
@@ -347,6 +434,27 @@ app.on('second-instance', showWindow);
 app.on('activate', showWindow);
 app.on('before-quit', () => { quitting = true; store.flush(); });
 app.on('window-all-closed', () => { /* stay alive in the menu bar */ });
+
+async function shots(dir) {
+  const fs = require('fs');
+  fs.mkdirSync(dir, { recursive: true });
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  await new Promise(r => win.webContents.once('did-finish-load', r));
+  win.setSize(1440, 960); win.showInactive(); win.webContents.setBackgroundThrottling(false);
+  const first = d().posts.slice().sort((a, b) => store.commentsOf(b.id).length - store.commentsOf(a.id).length)[0];
+  const thumbPost = d().posts.find(p => p.thumb);
+  const sub = Object.keys(d().subs)[0];
+  const pages = (process.env.SOLO_PAGES || `home=#/,popular=#/popular,explore=#/explore,sub=#/s/${sub},post=#/p/${first && first.id},thumb=#/p/${thumbPost && thumbPost.id},user=#/u/${d().me.name},inbox=#/inbox,submit=#/submit?type=poll`).split(',');
+  for (const pg of pages) {
+    const i = pg.indexOf('='), name = pg.slice(0, i), hash = pg.slice(i + 1);
+    await win.webContents.executeJavaScript(`location.hash = ${JSON.stringify(hash)}`);
+    await wait(2500);
+    win.webContents.invalidate(); await wait(400);
+    const img = await win.webContents.capturePage();
+    fs.writeFileSync(require('path').join(dir, name + '.png'), img.toPNG());
+  }
+  console.log('shots done');
+}
 
 app.whenReady().then(() => {
   guard.power = require('electron').powerMonitor;
@@ -362,4 +470,6 @@ app.whenReady().then(() => {
   if (hidden && app.dock) { app.dock.hide(); engine.visible = false; }
   engine.start();
   setInterval(() => updateTray(), 60000);
+  // SOLO_SHOTS=/dir: render each page and save a PNG (for checking the UI without a screen)
+  if (process.env.SOLO_SHOTS) shots(process.env.SOLO_SHOTS).catch(e => console.error('shots', e));
 });

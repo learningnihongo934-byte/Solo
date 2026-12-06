@@ -12,6 +12,7 @@
     s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
     s = s.replace(/(^|[^_\w])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>');
     s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+    s = s.replace(/&gt;!(.+?)!&lt;/g, '<span class="spoiler" title="Spoiler: click to show">$1</span>');
     s = s.replace(/(^|[\s(])\/?u\/([A-Za-z0-9_-]{2,24})/g, '$1<a href="#/u/$2">u/$2</a>');
     s = s.replace(/(^|[\s(])\/?[rs]\/([A-Za-z0-9_]{2,21})/g, '$1<a href="#/s/$2">s/$2</a>');
     s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
@@ -27,7 +28,7 @@
     for (const raw of lines) {
       const line = raw.replace(/^#{1,6}\s+/, '');
       let m;
-      if (/^\s*>/.test(line)) { flushPara(); flushList(); quote.push(line.replace(/^\s*>\s?/, '')); continue; }
+      if (/^\s*>(?!!)/.test(line)) { flushPara(); flushList(); quote.push(line.replace(/^\s*>\s?/, '')); continue; }
       flushQuote();
       if ((m = line.match(/^\s*[-*•]\s+(.*)/))) { flushPara(); if (!list || list.type !== 'ul') { flushList(); list = { type: 'ul', items: [] }; } list.items.push(m[1]); continue; }
       if ((m = line.match(/^\s*\d+[.)]\s+(.*)/))) { flushPara(); if (!list || list.type !== 'ol') { flushList(); list = { type: 'ol', items: [] }; } list.items.push(m[1]); continue; }

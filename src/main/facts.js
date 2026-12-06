@@ -6,14 +6,17 @@ async function lookup(query) {
   const key = query.toLowerCase().trim();
   if (cache.has(key)) return cache.get(key);
   const url = 'https://en.wikipedia.org/w/api.php?action=query&format=json&generator=search&gsrlimit=1' +
-    '&prop=extracts|info&inprop=url&exintro=1&explaintext=1&exchars=1400&redirects=1&gsrsearch=' + encodeURIComponent(query);
+    '&prop=extracts|info|pageimages|pageprops&ppprop=wikibase-shortdesc&piprop=thumbnail&pithumbsize=640&pilicense=any&inprop=url&exintro=1&explaintext=1&exchars=1400&redirects=1&gsrsearch=' + encodeURIComponent(query);
   let hit = null;
   try {
     const r = await fetch(url, { headers: { 'User-Agent': 'Solo/1.0 (local desktop app)' }, signal: AbortSignal.timeout(8000) });
     const j = await r.json();
     const page = j.query && Object.values(j.query.pages || {})[0];
     if (page && page.extract && !/may refer to:/.test(page.extract) && !/^(Glossary|List|Lists|Outline|Index|Timeline|History) of\b/i.test(page.title)) {
-      hit = { title: page.title, text: page.extract.replace(/\s+/g, ' ').trim(), url: page.fullurl };
+      const desc = (page.pageprops && page.pageprops['wikibase-shortdesc']) || '';
+      // only use the picture when the page is about a specific thing (a show, game, person, team, product), not a concept
+      const specific = /\b(series|film|movie|video game|game|manga|anime|novel|album|song|single|band|player|footballer|basketball|baseball|athlete|team|club|company|fictional character|book|franchise|singer|rapper|actor|actress|musician|director|console|smartphone|laptop|car|automobile|brand|television|tv|show|studio|youtuber|streamer|comic|webtoon|designer|label|restaurant|city|stadium|tournament|league)s?\b/i.test(desc.split(/\s+/).slice(0, 5).join(' '));
+      hit = { title: page.title, desc, text: page.extract.replace(/\s+/g, ' ').trim(), url: page.fullurl, thumb: page.thumbnail && specific ? page.thumbnail.source : null };
     }
   } catch { /* offline: no facts, the rubric still asks for caution */ }
   cache.set(key, hit);
