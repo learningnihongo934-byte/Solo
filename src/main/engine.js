@@ -146,13 +146,18 @@ class Engine extends EventEmitter {
       const job = this.nextJob();
       if (!job) {
         if (this.status.state !== 'idle') this.setStatus({ state: 'idle' });
-        const nextUrgent = this.urgent.length ? Math.min(...this.urgent.map(u => u.due)) : Infinity;
+        let nextUrgent = this.urgent.length ? Math.min(...this.urgent.map(u => u.due)) : Infinity;
+        if (this.guarded && nextUrgent !== Infinity) nextUrgent = Math.max(nextUrgent, (this.lastItemEnd || 0) + 30000);
         await this.sleep(Math.max(300, Math.min(nextUrgent, this.nextBackground) - Date.now()));
         continue;
       }
       try {
         await this.run(job);
         failures = 0;
+        if (!job.learning) {
+          this.lastItemEnd = Date.now();
+          if (this.guarded) this.nextBackground = Math.max(this.nextBackground, this.lastItemEnd + this.interval());
+        }
       } catch (e) {
         console.error('job failed', job.type, e.message);
         failures++;
@@ -165,7 +170,13 @@ class Engine extends EventEmitter {
     }
   }
 
+  get guarded() { return (this.s.antiLag || 'balanced') !== 'off'; }
+
   interval() {
+    if (this.guarded) {   // anti-lag: one post or comment every 2 minutes
+      const hidden = !this.visible && this.s.hiddenPace === 'slower' ? 1.5 : 1;
+      return 120000 * hidden * (0.92 + rand() * 0.16);
+    }
     const base = { relaxed: 150, normal: 40, busy: 12 }[this.s.pace] || 40;
     const hidden = !this.visible && this.s.hiddenPace === 'slower' ? 3 : 1;
     return base * hidden * 1000 * (0.7 + rand() * 0.6);
@@ -174,12 +185,13 @@ class Engine extends EventEmitter {
   nextJob() {
     if (this.jobs.length) return this.jobs.shift();
     const now = Date.now();
-    const due = this.urgent.filter(u => u.due <= now).sort((a, b) => a.due - b.due)[0];
+    const urgentOk = !this.guarded || now >= (this.lastItemEnd || 0) + 30000;
+    const due = urgentOk && this.urgent.filter(u => u.due <= now).sort((a, b) => a.due - b.due)[0];
     if (due) { this.urgent.splice(this.urgent.indexOf(due), 1); return { ...due, urgent: true }; }
     if (now < this.nextBackground) return null;
     const aiPosts = this.d.posts.filter(p => !p.mine).length;
     // seed the board quickly on first run
-    this.nextBackground = now + (aiPosts < 10 ? 1500 : this.interval());
+    this.nextBackground = now + (aiPosts < 10 ? (this.guarded ? 20000 : 1500) : this.interval());
     if (aiPosts < 10) return { type: 'thread' };
     if (this.threadsSinceSuggest >= 12 || Object.keys(this.activeInterests()).length < 6 && this.threadsSinceSuggest >= 4) {
       this.threadsSinceSuggest = 0;
@@ -407,12 +419,16 @@ class Engine extends EventEmitter {
     const isOP = author === post.author && !post.mine;
     const persona = pick(PERSONAS);
     let stance = pickW(STANCES);
-    const length = pickW(LENGTHS);
+    let length = pickW(LENGTHS);
+    const parentWords = parent ? (parent.body.match(/\S+/g) || []).length : 99;
+    if (parentWords < 12) length = rand() < 0.6 ? LENGTHS[0][1] : LENGTHS[1][1];
+    else if (parentWords < 40 && length.startsWith('a long')) length = LENGTHS[2][1];
     if (isOP) stance = pick(['reply as the OP: thank them, answer, or push back', 'reply as the OP with a bit more context about your situation', 'reply as the OP, a short reaction']);
     if (parent && parent.mine && forced) stance = pick(['answer them directly and keep the conversation going', 'push back on what they said', 'answer, then ask them something back', 'react to what they said, briefly']);
     this.setStatus({ state: 'writing', what: 'comment', sub: sub.name, author, postId });
 
     const name = c => c.mine ? me : c.author;
+    const tagged = c => `u/${name(c)}${!c.mine && c.author === author ? ' (you)' : ''}`;
     const all = this.store.commentsOf(postId).filter(c => !c.deleted);
     const siblings = all.filter(c => (c.parentId || null) === (parentId || null)).map(c => c.body);
     let context = `Community: s/${sub.name}\nThread by u/${opName}: "${post.title}"\n`;
@@ -420,10 +436,11 @@ class Engine extends EventEmitter {
     if (post.link) context += `(Link post: ${post.source || ''} article. ${post.snippet ? 'Snippet: ' + clip(post.snippet, 300) : ''})\n`;
     context += factsBlock(post.facts);
     const tops = all.filter(c => !c.parentId && c.id !== parentId).slice(-6);
-    if (tops.length) context += `\nOther comments already in the thread:\n${tops.map(c => `- u/${name(c)}: ${clip(c.body, 160)}`).join('\n')}\n`;
+    if (tops.length) context += `\nOther comments already in the thread:\n${tops.map(c => `- ${tagged(c)}: ${clip(c.body, 160)}`).join('\n')}\n`;
     if (parent) {
       const chain = this.chainOf(parent);
-      context += `\nComment chain being replied to:\n${chain.map((c, i) => `${'  '.repeat(i)}u/${name(c)}: ${clip(c.body, 500)}`).join('\n')}\n`;
+      context += `\nComment chain being replied to:\n${chain.map((c, i) => `${'  '.repeat(i)}${tagged(c)}: ${clip(c.body, 500)}`).join('\n')}\n`;
+      if (chain.some(c => !c.mine && c.author === author)) context += `Lines marked (you) are what YOU (u/${author}) said earlier. Stay consistent with them and never argue with or quote your own words as if someone else said them.\n`;
     }
 
     const draft = await this.drafted('comment', {

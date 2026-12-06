@@ -51,6 +51,7 @@ function lint(kind, draft, ctx = {}) {
     const w = words(text).length;
     if (/one short sentence|few words/.test(ctx.length || '') && w > 45) p.push(`too long (${w} words) for a quick reply`);
     if (/two or three/.test(ctx.length || '') && w > 110) p.push(`too long (${w} words)`);
+    if (/one paragraph/.test(ctx.length || '') && w > 170) p.push(`too long (${w} words) for one paragraph`);
     for (const src of [ctx.postBody, ctx.parentBody]) if (src && copies(text, src, 8)) { p.push('copies text from the post/comment it replies to'); break; }
     const open = firstWords(text, 2);
     const sib = (ctx.siblings || []).filter(s => firstWords(s, 2) === open).length;
