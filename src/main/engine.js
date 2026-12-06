@@ -5,6 +5,7 @@ const { Names } = require('./names');
 const { factsFor, factsBlock } = require('./facts');
 const rubric = require('./rubric');
 const feeds = require('./feeds');
+const crowd = require('./crowd');
 
 const rand = Math.random;
 const pick = a => a[Math.floor(rand() * a.length)];
@@ -59,7 +60,17 @@ const THREAD_KINDS = [
   ['shower thought', 0.05, 'a short funny observation, the title is the whole joke, body usually empty'],
   ['rant', 0.06, 'a mildly angry rant about something annoying in this hobby/topic'],
   ['poll', 0.07, 'a poll: ask the community to pick one of 2 to 5 options, with a line of context in the body'],
+  ['pic', 0.10, 'an image post sharing a picture of one specific real thing (a show, game, character, player, team, product, place). The title reacts to it like a redditor would. Body empty. entities must name that exact thing'],
+  ['meme', 0.08, 'a meme image post: a relatable joke about this topic that people in the community will get. The title is a short caption or "me when..." style line. Body empty'],
+  ['screenshot', 0.05, 'a screenshot image post: a funny or relatable short social post, text-message exchange or note about this topic. Title is a short reaction ("this is so me", "found this lol"). Body empty'],
 ];
+const MEME_TEMPLATES = {
+  react: 'one big reaction face with a top line and a bottom line of text (texts: [top, bottom])',
+  'nah-yeah': 'two panels: a face rejecting the first thing, then a happy face approving the second (texts: [rejected thing, approved thing])',
+  chart: 'a silly bar chart (texts: [chart title, label 1, label 2, label 3], the last bar is huge)',
+  levels: 'four rows getting more and more enlightened, the last is the most absurd (texts: [level 1, level 2, level 3, level 4])',
+  versus: 'two faces side by side, labelled, with a caption on top (texts: [caption, left label, right label])',
+};
 
 const STANCES = [
   [0.16, 'agree and add a specific detail or experience of your own'],
@@ -106,6 +117,8 @@ class Engine extends EventEmitter {
     this.threadsSinceSuggest = 0;
     this.running = false;
     this.names = new Names(llm, () => this.usedNames());
+    this.SYSTEM = SYSTEM;
+    this.qComment = qComment;
     if (llm.guard) llm.guard.onWait = reason => {
       if (reason) { if (!this._held) this._held = this.status; if (this.status.message !== reason) this.setStatus({ state: 'waiting', message: reason }); }
       else if (this._held) { const h = this._held; this._held = null; this.setStatus(h); }
@@ -130,7 +143,7 @@ class Engine extends EventEmitter {
   start() {
     if (this.running) return;
     this.running = true;
-    try { this.fixSubCase(); } catch (e) { console.error(e); }
+    try { this.fixSubCase(); this.ensureClassics(); } catch (e) { console.error(e); }
     this.loop().catch(e => console.error('engine died', e));
   }
   sleep(ms) {
@@ -179,6 +192,11 @@ class Engine extends EventEmitter {
   }
 
   get guarded() { return (this.s.antiLag || 'balanced') !== 'off'; }
+  // nobody has touched the keyboard or mouse for a while: heavy work is fine
+  away() {
+    const g = this.llm.guard;
+    return g ? g.idleSeconds() >= 90 : false;
+  }
 
   interval() {
     if (this.guarded) {   // anti-lag: one post or comment every 2 minutes
@@ -198,18 +216,28 @@ class Engine extends EventEmitter {
     if (due) { this.urgent.splice(this.urgent.indexOf(due), 1); return { ...due, urgent: true }; }
     if (now < this.nextBackground) return null;
     const aiPosts = this.d.posts.filter(p => !p.mine).length;
-    // seed the board quickly on first run
-    this.nextBackground = now + (aiPosts < 10 ? (this.guarded ? 20000 : 1500) : this.interval());
-    if (aiPosts < 10) return { type: 'thread' };
+    // an empty board fills up in bursts first, then settles into the normal pace
+    const away = this.away();
+    const filling = this.backfilling() && (away || !this.guarded);
+    this.nextBackground = now + (filling ? (this.guarded ? 8000 : 1500) : this.interval());
+    this.filling = filling;
+    if (aiPosts < 10) return this.threadJob();
+    if (filling) return rand() < 0.3 ? this.threadJob() : (this.crowdTarget() || this.threadJob());
     if (this.threadsSinceSuggest >= 12 || Object.keys(this.activeInterests()).length < 6 && this.threadsSinceSuggest >= 4) {
       this.threadsSinceSuggest = 0;
       return { type: 'suggest', learning: true };
     }
     const r = rand();
-    if (r < 0.28) return { type: 'thread' };
-    if (r < 0.40) { const op = this.opReplyTarget(); if (op) return op; }
-    if (r < 0.46) { const dm = this.dmOpener(); if (dm) return dm; }
-    return this.commentTarget() || { type: 'thread' };
+    if (r < 0.22) return this.threadJob();
+    if (r < 0.28) { const op = this.opReplyTarget(); if (op) return op; }
+    if (r < 0.33) { const dm = this.dmOpener(); if (dm) return dm; }
+    if (r < 0.40) return this.commentTarget() || this.threadJob();
+    return this.crowdTarget() || this.commentTarget() || this.threadJob();
+  }
+  // about a third of new threads go to the general communities
+  threadJob() {
+    if (rand() < 0.32) { const c = pick(crowd.CLASSICS); return { type: 'thread', sub: c.name, kind: c.kind, kindDesc: c.desc, classic: true }; }
+    return { type: 'thread' };
   }
 
   async run(job) {
@@ -217,6 +245,7 @@ class Engine extends EventEmitter {
     if (job.type === 'thread') return this.writeThread(job);
     if (job.type === 'reply') return this.writeComment(job);
     if (job.type === 'dm') return this.writeDM(job);
+    if (job.type === 'crowd') return this.writeCrowd(job);
     if (job.type === 'extract') return this.extract(job);
     if (job.type === 'suggest') return this.suggest();
   }
@@ -342,7 +371,8 @@ class Engine extends EventEmitter {
     const strict = this.s.quality !== false;
     let feedback = '', best = null;
     for (let i = 0; i < (strict ? (mustReturn ? 2 : 3) : 1); i++) {
-      const draft = await write(feedback);
+      let draft = null;
+      try { draft = await write(feedback); } catch (e) { feedback = 'the last draft broke (' + String(e.message).slice(0, 60) + '), keep it shorter'; continue; }
       if (!draft) { feedback = 'it came out empty'; continue; }
       if (!strict) return draft;
       const problems = rubric.lint(kind, draft, lintCtx());
@@ -364,9 +394,9 @@ class Engine extends EventEmitter {
 
   async writeThread(job = {}) {
     const sub0 = job.sub && this.d.subs[job.sub];
-    const topic = job.topic || (sub0 ? ((sub0.tags || [])[0] || sub0.name.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase()) : this.pickTopic());
+    const topic = job.topic || (job.classic ? 'anything at all from everyday life' : sub0 ? ((sub0.tags || [])[0] || sub0.name.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase()) : this.pickTopic());
     const sub = sub0 || this.subFor(topic);
-    let [kind, , kindDesc] = job.kind ? THREAD_KINDS.find(k => k[0] === job.kind) : weighted(THREAD_KINDS, k => k[1] * (k[0] === 'news' && !this.s.news ? 0 : 1));
+    let [kind, , kindDesc] = job.kindDesc ? [job.kind, 0, job.kindDesc] : job.kind ? THREAD_KINDS.find(k => k[0] === job.kind) : weighted(THREAD_KINDS, k => k[1] * (k[0] === 'news' && !this.s.news ? 0 : 1));
     let news = null;
     if (kind === 'news') {
       news = await feeds.headline(topic, this.s.feeds || [], this.d.seenNews).catch(() => null);
@@ -382,6 +412,12 @@ class Engine extends EventEmitter {
     const required = ['title', 'body', 'tags', 'entities'];
     if (needAbout) { props.about = { type: 'string' }; required.push('about'); }
     if (kind === 'poll') { props.options = { type: 'array', items: { type: 'string' } }; required.push('options'); }
+    if (kind === 'meme') { props.template = { type: 'string', enum: Object.keys(MEME_TEMPLATES) }; props.texts = { type: 'array', items: { type: 'string', maxLength: 90 }, maxItems: 4 }; required.push('template', 'texts'); }
+    if (kind === 'screenshot') {
+      props.style = { type: 'string', enum: ['chirp', 'texts', 'notes'] }; props.name = { type: 'string', maxLength: 40 }; props.handle = { type: 'string', maxLength: 24 }; props.text = { type: 'string', maxLength: 320 };
+      props.lines = { type: 'array', maxItems: 7, items: { type: 'object', properties: { from: { type: 'string', enum: ['me', 'them'] }, text: { type: 'string', maxLength: 160 } }, required: ['from', 'text'] } };
+      required.push('style', 'name', 'handle', 'text', 'lines');
+    }
     let facts = [];
     const head = () => {
       let t = `Community: s/${sub.name}${sub.about ? ' (' + sub.about + ')' : ''}\nTopic: ${topic}\n`;
@@ -399,6 +435,8 @@ class Engine extends EventEmitter {
         if (recentTitles.length) prompt += `\nRecent posts here, don't repeat them:\n${recentTitles.map(t => '- ' + t).join('\n')}\n`;
         prompt += '\n' + rubric.brief('thread');
         if (feedback) prompt += `\nYour last draft was rejected by the editor: ${feedback}\nWrite a new, better one.\n`;
+        if (kind === 'meme') prompt += `\nMeme templates (all original, drawn by the app):\n${Object.entries(MEME_TEMPLATES).map(([k, v]) => `- ${k}: ${v}`).join('\n')}\nPick one, and write its texts: short (under 60 characters each), punchy, lowercase is fine, a real joke for people into ${topic}.\n`;
+        if (kind === 'screenshot') prompt += `\nScreenshot styles: "chirp" (a short social media post: made-up display name, @handle, text under 260 characters), "texts" (a text-message exchange of 3-7 lines between me and them; name is the contact name), "notes" (a phone note: name is the note title, text is the note). Invent names; never real people.\n`;
         prompt += `\nReturn JSON: title (under 120 characters, written like a sentence, not Title Case), body (can be empty for link posts and shower thoughts), tags (2-4 short lowercase topics), entities (real specific things the post names, as Wikipedia article titles with a hint in brackets when needed, e.g. "Berserk (manga)"; [] if none)${needAbout ? `, about (one short line describing what s/${sub.name} is for)` : ''}${kind === 'poll' ? ', options (2 to 5 short poll choices, the actual things people pick between)' : ''}.`;
         const res = await this.llm.json(SYSTEM, prompt, { type: 'object', properties: props, required }, { maxTokens: kind === 'story' || kind === 'rant' ? 900 : 600 });
         const title = clip((res.title || '').replace(/^["']|["']$/g, '').trim(), 300);
@@ -408,9 +446,22 @@ class Engine extends EventEmitter {
           for (const f of more) if (!facts.some(x => x.title === f.title)) facts.push(f);
           facts = facts.slice(0, 4);
         }
+        let meme = null, shot = null;
+        if (kind === 'meme') {
+          const texts = (res.texts || []).map(t => clip(String(t).trim(), 90)).filter(Boolean);
+          if (!MEME_TEMPLATES[res.template] || texts.length < 2) return null;
+          meme = { template: res.template, texts: texts.slice(0, 4), seed: Math.floor(rand() * 1e9), alt: `${res.template} meme: ${texts.join(' / ')}` };
+        }
+        if (kind === 'screenshot') {
+          const lines = (res.lines || []).map(l => ({ from: l.from === 'me' ? 'me' : 'them', text: clip(String(l.text || '').trim(), 200) })).filter(l => l.text).slice(0, 8);
+          shot = { style: ['chirp', 'texts', 'notes'].includes(res.style) ? res.style : 'chirp', name: clip(res.name || '', 40), handle: clip(String(res.handle || '').replace(/^@/, ''), 24), text: clip(res.text || '', 600), lines, likes: Math.round(Math.exp(rand() * 10)), at: Date.now() - num(1, 72) * 36e5 };
+          if (shot.style === 'texts' && lines.length < 2) shot.style = 'chirp';
+          if (shot.style !== 'texts' && !shot.text) return null;
+          shot.alt = shot.style === 'texts' ? 'text messages: ' + lines.map(l => `${l.from}: ${l.text}`).join(' / ') : `${shot.style} by ${shot.name}: ${shot.text}`;
+        }
         const options = kind === 'poll' ? [...new Set((res.options || []).map(o => clip(String(o).trim(), 80)).filter(Boolean))].slice(0, 5) : null;
         if (kind === 'poll' && (!options || options.length < 2)) return null;
-        return { title, body: (res.body || '').trim(), tags: res.tags || [], about: res.about, options };
+        return { title, body: kind === 'meme' || kind === 'screenshot' || kind === 'pic' ? '' : (res.body || '').trim(), tags: res.tags || [], about: res.about, options, meme, shot };
       },
     });
     if (!draft) return null;
@@ -422,8 +473,13 @@ class Engine extends EventEmitter {
       tags: [...new Set([normTag(topic), ...draft.tags.map(normTag).filter(Boolean)])].slice(0, 5),
       facts, thumb: (facts.find(f => f.thumb) || {}).thumb || null, grade: draft.grade ? draft.grade.scores : null,
       poll: draft.options ? { options: draft.options.map(text => ({ text, w: 0.2 + rand() })), choice: null } : null,
+      meme: draft.meme || null, shot: draft.shot || null,
       kind, created: now, q: qPost(!!news), userVote: 0,
     });
+    if (kind === 'pic') {
+      const img = (facts.find(f => f.image) || {}).image;
+      if (img) { post.image = img; post.thumb = null; } else post.kind = 'discussion';
+    }
     if (news) this.d.seenNews[news.link] = now;
     if (news || kind === 'poll' || rand() < 0.04) this.autoMod(post, news ? 'news' : kind === 'poll' ? 'poll' : 'general');
     this.threadsSinceSuggest++;
@@ -466,6 +522,9 @@ class Engine extends EventEmitter {
     let context = `Community: s/${sub.name}\nThread by u/${opName}: "${post.title}"\n`;
     if (post.body) context += `${clip(post.body, 1400)}\n`;
     if (post.link) context += `(Link post: ${post.source || ''} article. ${post.snippet ? 'Snippet: ' + clip(post.snippet, 300) : ''})\n`;
+    if (post.meme) context += `(Image post, a meme: ${post.meme.alt})\n`;
+    if (post.shot) context += `(Image post, a screenshot: ${post.shot.alt})\n`;
+    if (post.image) context += `(Image post: a picture of ${(post.facts || []).map(f => f.title)[0] || 'the thing in the title'})\n`;
     if (post.poll) context += `(This is a poll. Options: ${post.poll.options.map(o => o.text).join(' / ')}. You can say what you voted for and why.)\n`;
     context += factsBlock(post.facts);
     const tops = all.filter(c => !c.parentId && c.id !== parentId).slice(-6);
@@ -504,8 +563,13 @@ class Engine extends EventEmitter {
       grade: draft.grade ? draft.grade.scores : null,
     });
     this.emit('comment', c);
+    this.notifyReply(c, parent, post);
+    return c;
+  }
 
-    // your inbox: replies to you and mentions
+  // your inbox: replies to you and mentions
+  notifyReply(c, parent, post) {
+    const me = this.d.me.name, postId = post.id, body = c.body;
     let type = null;
     if (parent && parent.mine) type = 'comment_reply';
     else if (!parent && post.mine) type = 'post_reply';
@@ -650,6 +714,9 @@ class Engine extends EventEmitter {
     const now = Date.now();
     const offsets = [3, 12, 25, 45, 75, 120, 200, 360, 600, 900].slice(0, num(4, 9));
     for (const s of offsets) this.urgent.push({ type: 'reply', postId: post.id, parentId: null, due: now + s * 1000 * (0.8 + rand() * 0.4) });
+    // then the crowd arrives: bursts of comments and arguments under your post
+    post.target = num(60, 260);
+    for (const s of [70, 200, 420]) this.urgent.push({ type: 'crowd', postId: post.id, due: now + s * 1000 });
     this.jobs.push({ type: 'extract', learning: true, text: post.title + '\n' + (post.body || ''), postId: post.id, weight: 2 });
     this.wake();
   }
@@ -701,5 +768,7 @@ class Engine extends EventEmitter {
     return this.d.bios[name];
   }
 }
+
+crowd.install(Engine);
 
 module.exports = { Engine, normTag };

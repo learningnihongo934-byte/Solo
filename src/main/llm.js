@@ -4,6 +4,25 @@ const fs = require('fs');
 
 const OLLAMA_BINS = ['/usr/local/bin/ollama', '/opt/homebrew/bin/ollama', '/Applications/Ollama.app/Contents/Resources/ollama'];
 
+// output that ran out of tokens mid-way: cut back to the last complete object and close the brackets
+function repairJson(text) {
+  for (let pos = text.lastIndexOf('}'), tries = 0; pos > 0 && tries < 60; pos = text.lastIndexOf('}', pos - 1), tries++) {
+    const cut = text.slice(0, pos + 1);
+    const stack = [];
+    let inStr = false, esc = false;
+    for (const ch of cut) {
+      if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+      if (ch === '"') inStr = true;
+      else if (ch === '{' || ch === '[') stack.push(ch);
+      else if (ch === '}' || ch === ']') stack.pop();
+    }
+    if (inStr) continue;
+    const closed = cut + stack.reverse().map(c => (c === '{' ? '}' : ']')).join('');
+    try { return JSON.parse(closed); } catch { /* try an earlier cut */ }
+  }
+  return null;
+}
+
 class LLM {
   constructor(getSettings, guard) {
     this.getSettings = getSettings;
@@ -73,7 +92,7 @@ class LLM {
   }
 
   // Ask for JSON that matches `schema`. Returns the parsed object.
-  async json(system, user, schema, { temperature = 0.95, maxTokens = 700 } = {}) {
+  async json(system, user, schema, { temperature = 0.95, maxTokens = 700, numCtx = 6144 } = {}) {
     const body = {
       model: this.model,
       stream: false,
@@ -81,7 +100,7 @@ class LLM {
       format: schema,
       keep_alive: '10m',
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-      options: { temperature, top_p: 0.95, repeat_penalty: 1.08, num_predict: maxTokens, num_ctx: 6144, ...(this.guard ? this.guard.options() : {}) },
+      options: { temperature, top_p: 0.95, repeat_penalty: 1.08, num_predict: maxTokens, num_ctx: numCtx, ...(this.guard ? this.guard.options() : {}) },
     };
     if (this.guard) await this.guard.before(this.urgent);
     let r;
@@ -93,9 +112,15 @@ class LLM {
     if (!r.ok) throw new Error(`ollama ${r.status}: ${(await r.text()).slice(0, 200)}`);
     const j = await r.json();
     let text = (j.message && j.message.content) || '';
+    if (process.env.SOLO_DEBUG) console.log(`[llm] out ${j.eval_count} tok in ${(j.eval_duration / 1e9).toFixed(1)}s, prompt ${j.prompt_eval_count} tok in ${(j.prompt_eval_duration / 1e9).toFixed(1)}s, load ${(j.load_duration / 1e9).toFixed(1)}s, chars ${text.length}, ws ${(text.match(/\s/g) || []).length}`);
     text = text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
     const start = text.indexOf('{');
-    return JSON.parse(start > 0 ? text.slice(start) : text);
+    const raw = start > 0 ? text.slice(start) : text;
+    try { return JSON.parse(raw); } catch (e) {
+      const fixed = repairJson(raw);
+      if (fixed) return fixed;
+      throw e;
+    }
   }
 }
 

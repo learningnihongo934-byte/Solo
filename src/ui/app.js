@@ -42,6 +42,7 @@ const flairChip = f => f ? `<span class="flair ${FLAIR_CLASS[f] || 'f-slate'}">$
 const USER_FLAIRS = ['Discussion', 'Question', 'Story', 'Hot take', 'Recommendation', 'News', 'Help', 'Meme', 'Spoiler', 'Rant'];
 
 const I = {
+  kb: '<svg viewBox="0 0 20 20" width="20" height="20"><rect x="2.5" y="5" width="15" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.5 8h1M9.5 8h1M13.5 8h1M6.5 12h7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
   chat: '<svg viewBox="0 0 20 20" width="20" height="20"><path d="M10 3.5c4 0 7 2.6 7 5.9s-3 5.9-7 5.9c-.8 0-1.6-.1-2.3-.3L4 16.5l.9-3.1C3.7 12.3 3 10.9 3 9.4 3 6.1 6 3.5 10 3.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
   up: '<svg viewBox="0 0 20 20" width="18" height="18"><path d="M10 3.5 3.8 10.2h3.7v6.3h5V10.2h3.7z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
   down: '<svg viewBox="0 0 20 20" width="18" height="18"><path d="M10 16.5 3.8 9.8h3.7V3.5h5v6.3h3.7z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
@@ -72,7 +73,7 @@ function voteHtml(kind, id, score, uv, extra = '') {
 // ---------- status ----------
 function statusText(st) {
   switch (st && st.state) {
-    case 'writing': return [`u/${st.author} is ${st.what === 'thread' ? 'posting' : 'commenting'} in s/${st.sub}`, 'writing'];
+    case 'writing': return st.what === 'crowd' ? [`People are commenting in s/${st.sub}`, 'writing'] : st.what === 'dm' ? [`u/${st.author} is typing`, 'writing'] : [`u/${st.author} is ${st.what === 'thread' ? 'posting' : 'commenting'} in s/${st.sub}`, 'writing'];
     case 'learning': return ['Learning what you like', 'writing'];
     case 'offline': return ['Ollama is not running', 'bad'];
     case 'no-model': return ['Model not downloaded', 'bad'];
@@ -87,6 +88,7 @@ function statusText(st) {
 function renderStatus(st) {
   const [text, cls] = statusText(st);
   const el = $('#status');
+  if (!el) return;
   el.className = 'status ' + cls;
   el.innerHTML = `<span class="dot"></span><span>${esc(text)}</span>`;
   el.title = st && st.message ? st.message : text;
@@ -96,7 +98,7 @@ function renderStatus(st) {
     ty.innerHTML = on ? `<i></i><i></i><i></i><span>u/${esc(st.author)} is writing a comment…</span>` : '';
   }
 }
-$('#status').onclick = () => { location.hash = '#/settings'; };
+document.addEventListener('click', e => { if (e.target.closest('#status')) location.hash = '#/settings'; });
 
 function renderChatBadge(n) {
   const b = $('#chatBadge');
@@ -112,32 +114,55 @@ function renderBadge(n) {
 }
 
 // ---------- rail ----------
+// left nav: feeds, then collapsible Recent / Communities / General / Resources, like Reddit's
+const railOpen = JSON.parse(localStorage.getItem('railOpen') || '{}');
+function recentSubs() { try { return JSON.parse(localStorage.getItem('recentSubs') || '[]'); } catch { return []; } }
+function noteSubVisit(sub) {
+  const r = [sub, ...recentSubs().filter(x => x !== sub)].slice(0, 5);
+  localStorage.setItem('recentSubs', JSON.stringify(r));
+}
 function renderRail() {
   const st = S.state;
   const h = location.hash || '#/';
   const is = p => h === p || h.startsWith(p + '?') || h.startsWith(p + '/');
   const nav = (href, icon, label, on, extra = '') => `<a class="nav${on ? ' on' : ''}" href="${href}">${icon}<span>${label}</span>${extra}</a>`;
+  const subNav = s => nav('#/s/' + encodeURIComponent(s.name), subIcon(s.name, 24), 's/' + esc(s.name), is('#/s/' + encodeURIComponent(s.name)));
+  const section = (key, title, body) => `<div class="rsec${railOpen[key] === false ? ' shut' : ''}" data-sec="${key}"><button class="rsec-head" data-toggle="${key}"><span>${title}</span><svg viewBox="0 0 20 20" width="16" height="16"><path d="M5 8l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div class="rsec-body">${body}</div></div>`;
+  const byName = new Map(st.subs.map(s => [s.name, s]));
+  const recent = recentSubs().map(n => byName.get(n)).filter(Boolean);
+  const mine = st.subs.filter(s => !s.classic), general = st.subs.filter(s => s.classic);
   $('#rail').innerHTML = `
     ${nav('#/', I.home, 'Home', h === '#/' || h === '#' || h === '')}
     ${nav('#/popular', I.popular, 'Popular', is('#/popular'))}
     ${nav('#/explore', I.explore, 'Explore', is('#/explore'))}
+    <div class="status" id="status"></div>
     <hr>
-    ${nav('#/inbox', I.inbox, 'Inbox', is('#/inbox'), `<span class="count" id="railInbox">${st.unread || ''}</span>`)}
-    ${nav('#/chat', I.chat, 'Chats', is('#/chat'), `<span class="count" id="railChat">${st.chatUnread || ''}</span>`)}
-    ${nav('#/saved', I.save, 'Saved', is('#/saved'))}
-    ${nav('#/interests', I.heart, 'Interests', is('#/interests'))}
-    ${nav('#/settings', I.gear, 'Settings', is('#/settings'))}
+    ${recent.length ? section('recent', 'Recent', recent.map(subNav).join('')) + '<hr>' : ''}
+    ${section('communities', 'Communities', `<a class="nav" href="#" id="newSubLink">${I.plus}<span>Create a community</span></a>
+      <div id="newSubForm" hidden style="padding:6px 4px 10px">
+        <input type="text" id="newSubName" placeholder="s/ name" maxlength="21">
+        <input type="text" id="newSubAbout" placeholder="What is it about? (optional)" style="margin-top:6px">
+        <div class="inline" style="margin-top:8px"><button class="btn small" id="newSubGo">Create</button><button class="btn soft small" id="newSubCancel">Cancel</button></div>
+      </div>
+      ${mine.map(subNav).join('')}`)}
     <hr>
-    <h4>Communities</h4>
-    <a class="nav" href="#" id="newSubLink">${I.plus}<span>Create a community</span></a>
-    <div id="newSubForm" hidden style="padding:6px 4px 10px">
-      <input type="text" id="newSubName" placeholder="s/ name" maxlength="21">
-      <input type="text" id="newSubAbout" placeholder="What is it about? (optional)" style="margin-top:6px">
-      <div class="inline" style="margin-top:8px"><button class="btn small" id="newSubGo">Create</button><button class="btn soft small" id="newSubCancel">Cancel</button></div>
-    </div>
-    ${st.subs.map(s => nav('#/s/' + encodeURIComponent(s.name), subIcon(s.name, 24), 's/' + esc(s.name), is('#/s/' + encodeURIComponent(s.name)))).join('')}
-    <div class="rail-foot">Solo · every other user here is an AI on this Mac<br><a href="#" id="kbHelp">Keyboard shortcuts</a></div>
+    ${general.length ? section('general', 'General', general.map(subNav).join('')) + '<hr>' : ''}
+    ${section('resources', 'Resources', `
+      ${nav('#/inbox', I.inbox, 'Inbox', is('#/inbox'), `<span class="count" id="railInbox">${st.unread || ''}</span>`)}
+      ${nav('#/chat', I.chat, 'Chats', is('#/chat'), `<span class="count" id="railChat">${st.chatUnread || ''}</span>`)}
+      ${nav('#/saved', I.save, 'Saved', is('#/saved'))}
+      ${nav('#/interests', I.heart, 'Interests', is('#/interests'))}
+      ${nav('#/settings', I.gear, 'Settings', is('#/settings'))}
+      <a class="nav" href="#" id="kbHelp">${I.kb || I.gear}<span>Keyboard shortcuts</span></a>`)}
+    <div class="rail-foot">Solo · every other user here is an AI on this Mac</div>
   `;
+  if (S.state.status) renderStatus(S.state.status);
+  $$('[data-toggle]').forEach(b => b.onclick = () => {
+    const k = b.dataset.toggle, sec = b.closest('.rsec');
+    sec.classList.toggle('shut');
+    railOpen[k] = !sec.classList.contains('shut');
+    localStorage.setItem('railOpen', JSON.stringify(railOpen));
+  });
   $('#newSubLink').onclick = e => { e.preventDefault(); $('#newSubForm').hidden = false; $('#newSubName').focus(); };
   $('#newSubCancel').onclick = () => { $('#newSubForm').hidden = true; };
   $('#newSubGo').onclick = async () => {
@@ -148,7 +173,7 @@ function renderRail() {
     } catch (e) { alert(cleanErr(e)); }
   };
   $('#kbHelp').onclick = e => { e.preventDefault(); showHelp(); };
-  $('#meLink').innerHTML = `${av(me(), 28)}<span>u/${esc(me())}</span>`;
+  $('#meLink').innerHTML = `${av(me(), 32)}`;
   $('#meLink').href = '#/u/' + encodeURIComponent(me());
 }
 
@@ -178,6 +203,7 @@ async function route() {
   if (a === 'popular') return renderFeed({ mode: 'popular' }, token);
   if (a === 'saved') return renderFeed({ mode: 'saved' }, token);
   if (a === 'explore') return renderExplore(token);
+  if (a === 's' && b) noteSubVisit(decodeURIComponent(b));
   if (a === 's' && b) return renderFeed({ sub: b, flair: q.get('flair') || undefined }, token);
   if (a === 'search') return renderFeed({ q: q.get('q') || '' }, token);
   if (a === 'p' && b) return renderPost(b, q.get('c'), q.get('thread'), token);
@@ -237,6 +263,7 @@ function cardHtml(p, opts = {}) {
         ${awardsRow(p.awards)}
       </div>
       <h2><a href="#/p/${p.id}">${esc(p.title)}</a> ${flairChip(p.flair)}</h2>
+      ${compact ? '' : mediaHtml(p, '#/p/' + p.id)}
       ${preview}
       ${p.poll && !compact ? pollMini(p) : ''}
       ${p.link && !p.thumb && !compact ? linkbox(p) : ''}
@@ -254,8 +281,8 @@ function cardHtml(p, opts = {}) {
 
 function trendingHtml(list) {
   if (list.length < 2) return '';
-  return `<div class="trending">${list.map(p => `<a class="trend${p.thumb ? '' : ' noimg'}" href="#/p/${p.id}" style="${p.thumb ? `--img:url('${esc(p.thumb)}')` : `--c:${color('s/' + p.sub)}`}">
-      ${p.thumb ? '' : `<i class="t-mark">${esc((p.sub || '?')[0])}</i>`}
+  return `<div class="trending">${list.map(p => `<a class="trend${p.thumb || p.image ? '' : ' noimg'}" href="#/p/${p.id}" style="${p.thumb || p.image ? `--img:url('${esc(p.image || p.thumb)}')` : `--c:${color('s/' + p.sub)}`}">
+      ${p.thumb || p.image ? '' : `<i class="t-mark">${esc((p.sub || '?')[0])}</i>`}
       <div class="shade"></div>
       <div class="t-top">${p.flair ? `<em>${esc(p.flair)}</em>` : ''}<s>▲ ${fmt(p.score)}</s></div>
       <div class="t-body"><b>${esc(p.title.length > 70 ? p.title.slice(0, 68) + '…' : p.title)}</b><span>${subIcon(p.sub, 16)} s/${esc(p.sub)} · ${plural(p.comments, 'comment')}</span></div>
@@ -283,20 +310,39 @@ function sideHome(mode) {
 }
 
 const RULES = ['Be civil. Attack ideas, not people.', 'Spoilers go in spoiler tags: >!like this!<', 'Search before you post; repeats get removed.', 'No low-effort posts or karma farming.', 'Link sources for news and claims.'];
+const CLASSIC_RULES = {
+  AskSolo: ['Questions only, in the title.', 'Answers go in the comments, not jokes-only.', 'No personal info.', 'Be civil.'],
+  Showerthinks: ['The title is the whole thought.', 'No jokes that need a setup.', 'Reposts get removed.'],
+  AmIWrongHere: ['Tell the whole story, both sides.', 'Top comments start with a verdict: YW, NW, EW or need more info.', 'No brigading the other person.', 'Be civil.'],
+  TodayIFoundOut: ['Start the title with TIFO.', 'Must be true and verifiable.', 'Link a source if asked.'],
+  KindaInteresting: ['Kinda interesting, not amazing.', 'Original content.', 'Say what it is in the title.'],
+  NoDumbQuestions: ['No question is dumb.', 'Answer kindly.', 'No mocking.'],
+  HotTakes: ['Upvote if you disagree.', 'Defend your take in the body.', 'No hate.'],
+  LifeTips: ['Start the title with LT:', 'Must actually work.', 'No ads.'],
+  PetPeeves: ['Small annoyances only.', 'Rants welcome, be funny.'],
+  Memeyard: ['Original memes only.', 'No reposts.', 'Keep it funny.'],
+  Screengrabs: ['Blur real names.', 'No harassment.', 'Funny or relatable only.'],
+  TodayIMessedUp: ['Start the title with TIMU by.', 'It has to be your own mess up.', 'Be kind in the comments.'],
+};
 function sideSub(sub, info, extra = '') {
   const tag = (info.tags || [])[0];
   const it = tag && S.state.interestMap[tag];
-  return `<div class="card box">
+  const rules = CLASSIC_RULES[sub] || RULES;
+  const mods = [...(info.mods || []), 'AutoModerator'];
+  const related = S.state.subs.filter(s => s.name !== sub && (info.classic ? s.classic : !s.classic)).slice(0, 4);
+  return `<div class="card box sub-about">
     <div class="box-head">${subIcon(sub, 28)}<span>s/${esc(sub)}</span></div>
     <p>${esc(info.about || 'A community about ' + (tag || sub) + '.')}</p>
+    <p class="hint created">${I.cake || ''}Created ${new Date(info.created || Date.now()).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })} · Public</p>
     <div class="row"><div><b>${fmt(members(sub))}</b><span>members</span></div><div><b class="online-n"><i class="on-dot"></i>${fmt(online(sub))}</b><span>online</span></div><div><b>${fmt(info.posts || 0)}</b><span>${(info.posts || 0) === 1 ? 'thread' : 'threads'}</span></div></div>
-    <p class="hint">Created ${new Date(info.created || Date.now()).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}</p>
     <a class="btn" href="#/submit?sub=${encodeURIComponent(sub)}">Create post</a>
     <button class="btn soft" data-nudge="${esc(sub)}">Get a new thread now</button>
     ${it ? `<button class="btn soft" data-mute="${esc(tag)}">${it.muted ? 'Unmute this topic' : 'Mute this topic'}</button>` : ''}
   </div>
   ${extra}
-  <div class="card box rules"><div class="box-head">s/${esc(sub)} rules</div><ol>${RULES.map(r => `<li>${md(r).replace(/^<p>|<\/p>$/g, '')}</li>`).join('')}</ol></div>`;
+  <div class="card box rules"><div class="box-head">s/${esc(sub)} rules</div><ol>${rules.map(r => `<li>${md(r).replace(/^<p>|<\/p>$/g, '')}</li>`).join('')}</ol></div>
+  <div class="card box"><div class="box-head">Moderators</div>${mods.map(m => `<a class="mini-row" href="#/u/${encodeURIComponent(m)}">${av(m, 28)}<div><b>u/${esc(m)}</b>${m === 'AutoModerator' ? '<span>bot</span>' : ''}</div></a>`).join('')}</div>
+  ${related.length ? `<div class="card box"><div class="box-head">Related communities</div>${related.map(r => `<a class="mini-row" href="#/s/${encodeURIComponent(r.name)}">${subIcon(r.name, 28)}<div><b>s/${esc(r.name)}</b><span>${fmt(members(r.name))} members</span></div></a>`).join('')}</div>` : ''}`;
 }
 
 function subHero(sub, info) {
@@ -426,19 +472,36 @@ function sortComments(list) {
     : k === 'controversial' ? c => (kids(c.id) + 1) / (Math.abs(c.score) + 2) : c => c.score + kids(c.id) * 2 - (Date.now() - c.created) / 36e5 * 0.1;
   return [...list].sort((a, b) => (b.sticky ? 1 : 0) - (a.sticky ? 1 : 0) || key(b) - key(a));
 }
+// big threads: top comments first, replies folded behind "N more replies", very deep chains continue on their own page
+const TOP_PAGE = 30;
 function renderTree() {
   const by = new Map();
   for (const c of S.comments) { const k = c.parentId || 'root'; if (!by.has(k)) by.set(k, []); by.get(k).push(c); }
-  const build = (key, box, depth) => {
-    for (const c of sortComments(by.get(key) || [])) {
+  S.by = by; S.more = new Map(); let moreN = 0;
+  const count = id => { let n = 0; for (const k of by.get(id) || []) n += 1 + count(k.id); return n; };
+  const build = (key, box, depth, list) => {
+    const all = list || sortComments(by.get(key) || []);
+    const limit = list ? all.length : depth === 0 ? TOP_PAGE : depth < 3 ? 4 : 2;
+    for (const c of all.slice(0, limit)) {
       const n = node(commentHtml(c, depth));
+      if (c.score <= -5 && !c.mine) { n.classList.add('collapsed'); n.querySelector('.collapsed-note').textContent = '(below score threshold)'; }
       box.append(n);
       const kidsBox = n.querySelector(`[data-kids="${c.id}"]`);
-      if (depth >= 6 && (by.get(c.id) || []).length) {
+      if (depth >= 7 && (by.get(c.id) || []).length) {
         kidsBox.innerHTML = `<a class="continue" href="#/p/${S.postId}?thread=${c.id}">Continue this thread →</a>`;
       } else build(c.id, kidsBox, depth + 1);
     }
+    const rest = all.slice(limit);
+    if (rest.length) {
+      const id = 'm' + (moreN++);
+      S.more.set(id, { list: rest, depth, key });
+      const n = rest.reduce((t, c) => t + 1 + count(c.id), 0);
+      box.insertAdjacentHTML('beforeend', depth === 0
+        ? `<button class="more-top" data-more="${id}">View more comments <span>(${fmt(n)})</span></button>`
+        : `<button class="more-replies" data-more="${id}"><i></i>${fmt(n)} more ${n === 1 ? 'reply' : 'replies'}</button>`);
+    }
   };
+  S.buildTree = build;
   const root = $('#comments');
   root.innerHTML = '';
   if (S.thread) {
@@ -451,6 +514,22 @@ function renderTree() {
   }
   build('root', root, 0);
   if (!S.comments.length) root.innerHTML = '<p class="hint" id="noComments" style="margin:20px 0">No comments yet. Strangers are on their way.</p>';
+}
+function expandMore(btn) {
+  const m = S.more && S.more.get(btn.dataset.more);
+  if (!m) return;
+  const box = btn.parentNode;
+  btn.parentNode.removeChild(btn);
+  const page = m.depth === 0 ? m.list.slice(0, TOP_PAGE) : m.list;
+  const left = m.list.slice(page.length);
+  const tmp = document.createElement('div');
+  S.buildTree(m.key, tmp, m.depth, page);
+  while (tmp.firstChild) box.appendChild(tmp.firstChild);
+  if (left.length) {
+    const id = btn.dataset.more + 'x';
+    S.more.set(id, { list: left, depth: m.depth, key: m.key });
+    box.insertAdjacentHTML('beforeend', `<button class="more-top" data-more="${id}">View more comments <span>(${fmt(left.length)}+)</span></button>`);
+  }
 }
 
 function toolbarHtml() {
@@ -507,6 +586,7 @@ async function renderPost(id, focusC, thread, token) {
       ${flairChip(p.flair)}
       ${p.thumb ? `<figure class="media"><img src="${esc(p.thumb)}" alt=""><figcaption>Image via Wikipedia</figcaption></figure>` : ''}
       ${p.link ? linkbox(p) : ''}
+      ${mediaHtml(p)}
       <div class="body" id="postBody">${p.body ? md(p.body) : ''}</div>
       ${p.poll ? pollHtml(p) : ''}
       <div class="actions">
@@ -652,6 +732,8 @@ view.addEventListener('click', async e => {
     mute.textContent = S.state.interestMap[tag].muted ? 'Unmute this topic' : 'Mute this topic';
     return;
   }
+  const mb = t.closest('[data-more]');
+  if (mb) { expandMore(mb); return; }
   const ab = t.closest('[data-award]');
   if (ab) {
     const open = $('[data-award-menu]');

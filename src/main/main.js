@@ -27,7 +27,7 @@ function score(x, tau) {
   const age = Date.now() - x.created;
   return Math.round(x.q * (1 - Math.exp(-age / tau))) + (x.userVote || 0) + (x.mine ? 1 : 0);
 }
-const FLAIRS = { question: 'Question', discussion: 'Discussion', story: 'Story', 'hot take': 'Hot take', recommendation: 'Recommendation', news: 'News', 'shower thought': 'Shower thought', rant: 'Rant', poll: 'Poll' };
+const FLAIRS = { question: 'Question', discussion: 'Discussion', story: 'Story', 'hot take': 'Hot take', recommendation: 'Recommendation', news: 'News', 'shower thought': 'Shower thought', rant: 'Rant', poll: 'Poll', pic: 'Pic', meme: 'Meme', screenshot: 'Screenshot', til: 'TIFO', tip: 'Tip' };
 function ratio(x) {
   const h = [...x.id].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) | 0, 7) >>> 0;
   return x.q < 0 ? 28 + h % 30 : x.q < 20 ? 72 + h % 20 : 86 + h % 13;
@@ -45,7 +45,7 @@ function postView(p) {
   const cs = store.commentsOf(p.id);
   const sc = score(p, TAU_POST);
   return {
-    flair: p.flair || FLAIRS[p.kind] || null, thumb: p.thumb || null, ratio: ratio(p), poll: pollView(p, sc),
+    flair: p.flair || FLAIRS[p.kind] || null, thumb: p.thumb || null, image: p.image || null, meme: p.meme || null, shot: p.shot || null, ratio: ratio(p), poll: pollView(p, sc),
     saved: !!(d().saved || {})[p.id], edited: p.edited || null,
     id: p.id, sub: p.sub, author: p.mine ? d().me.name : p.author, title: p.title, body: p.body,
     link: p.link, source: p.source, kind: p.kind, created: p.created, tags: p.tags || [],
@@ -100,7 +100,7 @@ const api = {
     for (const p of d().posts) counts[p.sub] = (counts[p.sub] || 0) + 1;
     const w = sub => Math.max(0, ...(sub.tags || []).map(t => (d().interests[t] && !d().interests[t].muted && d().interests[t].w) || 0));
     return Object.values(d().subs)
-      .map(s => ({ name: s.name, about: s.about, created: s.created, mine: !!s.mine, tags: s.tags || [], posts: counts[s.name] || 0, weight: w(s) }))
+      .map(s => ({ name: s.name, about: s.about, created: s.created, mine: !!s.mine, classic: !!s.classic, tags: s.tags || [], posts: counts[s.name] || 0, weight: w(s), mods: ((d().regulars || {})[s.name] || []).filter(r => r.mod).map(r => r.name) }))
       .sort((a, b) => b.weight - a.weight || b.posts - a.posts);
   },
   feed({ sub, sort = 'hot', author, q, flair, mode, limit = 30, offset = 0 } = {}) {
@@ -504,6 +504,7 @@ async function shots(dir) {
   const fs = require('fs');
   fs.mkdirSync(dir, { recursive: true });
   const wait = ms => new Promise(r => setTimeout(r, ms));
+  win.webContents.on('console-message', (_e, level, msg) => { if (level >= 2) console.log('[renderer]', msg); });
   await new Promise(r => win.webContents.once('did-finish-load', r));
   win.setSize(1440, 960); win.showInactive(); win.webContents.setBackgroundThrottling(false);
   checkMilestones();
@@ -513,9 +514,10 @@ async function shots(dir) {
   const sub = Object.keys(d().subs)[0];
   const pages = (process.env.SOLO_PAGES || `home=#/,popular=#/popular,explore=#/explore,sub=#/s/${sub},post=#/p/${first && first.id},thumb=#/p/${thumbPost && thumbPost.id},user=#/u/${d().me.name},inbox=#/inbox,submit=#/submit?type=poll`).split(',');
   for (const pg of pages) {
-    const i = pg.indexOf('='), name = pg.slice(0, i), hash = pg.slice(i + 1);
+    const i = pg.indexOf('='), name = pg.slice(0, i), [hash, scroll] = pg.slice(i + 1).split('@');
     await win.webContents.executeJavaScript(`location.hash = ${JSON.stringify(hash)}`);
     await wait(2500);
+    if (scroll) { await win.webContents.executeJavaScript(`document.getElementById('view').scrollTop = ${+scroll}`); await wait(300); }
     win.webContents.invalidate(); await wait(400);
     const img = await win.webContents.capturePage();
     fs.writeFileSync(require('path').join(dir, name + '.png'), img.toPNG());
@@ -535,7 +537,7 @@ app.whenReady().then(() => {
   const hidden = login.wasOpenedAsHidden || login.wasOpenedAtLogin || process.argv.includes('--hidden');
   createWindow(!hidden);
   if (hidden && app.dock) { app.dock.hide(); engine.visible = false; }
-  engine.start();
+  if (!process.env.SOLO_SHOTS) engine.start(); // screenshot runs never touch the model
   setInterval(() => updateTray(), 60000);
   // SOLO_SHOTS=/dir: render each page and save a PNG (for checking the UI without a screen)
   if (process.env.SOLO_SHOTS) shots(process.env.SOLO_SHOTS).catch(e => console.error('shots', e));
