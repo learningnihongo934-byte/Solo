@@ -201,7 +201,7 @@ function renderRail() {
 
 async function refreshState() {
   S.state = await call('state');
-  S.pfps = { ...(S.pfps || {}), ...(S.state.pfps || {}) };
+  S.pfps = S.state.settings.webPfps === false ? {} : { ...(S.pfps || {}), ...(S.state.pfps || {}) };
   renderRail();
   renderBadge(S.state.unread); renderChatBadge(S.state.chatUnread);
   renderStatus(S.state.status);
