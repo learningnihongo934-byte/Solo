@@ -7,6 +7,7 @@ const { LLM } = require('./llm');
 const { Engine, normTag } = require('./engine');
 const { Guard } = require('./guard');
 const { CloudLink } = require('./cloud');
+const { Pfps } = require('./pfp');
 
 // a test copy with its own data folder (SOLO_HOME) can run next to the real app
 if (process.env.SOLO_HOME) app.setPath('userData', process.env.SOLO_HOME);
@@ -18,6 +19,7 @@ const guard = new Guard(() => store.data.settings);
 const llm = new LLM(() => store.data.settings, guard);
 const engine = new Engine(store, llm);
 const d = () => store.data;
+const pfps = new Pfps(store);
 // test copies and screenshot runs never talk to the real server
 const cloud = new CloudLink(store, engine, (got, awayFrom) => welcomeBack(got, awayFrom));
 const cloudAllowed = !process.env.SOLO_HOME && !process.env.SOLO_SHOTS;
@@ -55,7 +57,7 @@ function postView(p) {
     link: p.link, source: p.source, kind: p.kind, created: p.created, tags: p.tags || [],
     score: sc, userVote: p.userVote || 0, mine: !!p.mine,
     comments: cs.filter(c => !c.deleted && !c.mod).length,
-    youCommented: cs.some(c => c.mine), awards: awardsOf(p),
+    youCommented: cs.some(c => c.mine), awards: awardsOf(p), pfp: p.mine ? null : pfps.of(p.author, p.sub),
   };
 }
 function commentView(c) {
@@ -63,6 +65,7 @@ function commentView(c) {
     id: c.id, postId: c.postId, parentId: c.parentId, author: c.deleted ? '[deleted]' : (c.mine ? d().me.name : c.author),
     body: c.body, created: c.created, score: score(c, TAU_COMMENT), userVote: c.userVote || 0,
     mine: !!c.mine, op: !!c.op, deleted: !!c.deleted, mod: !!c.mod, sticky: !!c.sticky, edited: c.edited || null, awards: awardsOf(c),
+    pfp: c.mine || c.deleted ? null : pfps.of(c.author, (store.postById.get(c.postId) || {}).sub),
   };
 }
 function hot(p) {
@@ -87,7 +90,7 @@ const api = {
       me: d().me, settings: d().settings, status: engine.status,
       unread: d().inbox.filter(i => !i.read).length,
       chatUnread: chatUnread(),
-      subs: api.subs(), interestMap, topInterests,
+      subs: api.subs(), interestMap, topInterests, pfps: pfps.map(),
       counts: { posts: d().posts.length, comments: d().comments.length, strangers: strangers.size },
       recent: Object.entries(d().visits || {}).sort((a, b) => b[1] - a[1]).map(([id]) => store.postById.get(id)).filter(Boolean).slice(0, 5).map(postView),
     };
@@ -104,7 +107,7 @@ const api = {
     for (const p of d().posts) counts[p.sub] = (counts[p.sub] || 0) + 1;
     const w = sub => Math.max(0, ...(sub.tags || []).map(t => (d().interests[t] && !d().interests[t].muted && d().interests[t].w) || 0));
     return Object.values(d().subs)
-      .map(s => ({ name: s.name, about: s.about, created: s.created, mine: !!s.mine, classic: !!s.classic, tags: s.tags || [], posts: counts[s.name] || 0, weight: w(s), mods: ((d().regulars || {})[s.name] || []).filter(r => r.mod).map(r => r.name) }))
+      .map(s => ({ name: s.name, about: s.about, created: s.created, mine: !!s.mine, classic: !!s.classic, tags: s.tags || [], posts: counts[s.name] || 0, weight: w(s), mods: ((d().regulars || {})[s.name] || []).filter(r => r.mod).map(r => (pfps.of(r.name, s.name), r.name)) }))
       .sort((a, b) => b.weight - a.weight || b.posts - a.posts);
   },
   feed({ sub, sort = 'hot', author, q, flair, mode, limit = 30, offset = 0 } = {}) {
@@ -578,6 +581,7 @@ app.whenReady().then(() => {
   createWindow(!hidden);
   if (hidden && app.dock) { app.dock.hide(); engine.visible = false; }
   if (!process.env.SOLO_SHOTS) engine.start(); // screenshot runs never touch the model
+  if (!process.env.SOLO_SHOTS || process.env.SOLO_PFP) pfps.warm();
   if (cloudAllowed) {
     cloud.start();
     const pm = require('electron').powerMonitor;

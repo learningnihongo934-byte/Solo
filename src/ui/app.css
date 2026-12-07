@@ -575,3 +575,7 @@ kbd { min-width: 120px; font: 12px ui-monospace, Menlo, monospace; color: var(--
 .aw-top a:hover { color: var(--link); }
 .aw-sub { color: var(--meta); font-weight: 500; font-size: 12.5px; margin-right: 8px; }
 .aw-people { margin-top: 8px; }
+
+/* profile pictures from the internet */
+.av.web { overflow: hidden; }
+.av.web img { width: 100%; height: 100%; object-fit: cover; display: block; }

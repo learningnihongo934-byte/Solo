@@ -1,5 +1,12 @@
 /* Solo UI: a small hash-routed app. Data comes from the main process via window.solo. */
-const call = (name, ...args) => window.solo.call(name, ...args);
+// every result is scanned for bot pictures (posts and comments carry a pfp URL)
+const scanPfps = (x, depth = 0) => {
+  if (!x || typeof x !== 'object' || depth > 3) return;
+  if (Array.isArray(x)) { for (const y of x) scanPfps(y, depth + 1); return; }
+  if (x.pfp && x.author) (S.pfps = S.pfps || {})[x.author] = x.pfp;
+  for (const k of ['posts', 'comments', 'post', 'recent', 'items', 'comment']) if (x[k]) scanPfps(x[k], depth + 1);
+};
+const call = (name, ...args) => window.solo.call(name, ...args).then(r => { scanPfps(r); return r; });
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const view = $('#view');
@@ -13,7 +20,22 @@ const COLORS = ['#d9480f', '#2b8a3e', '#1971c2', '#ae3ec9', '#e67700', '#0c8599'
 function hash(s) { let h = 7; for (const ch of s || '') h = (h * 31 + ch.charCodeAt(0)) | 0; return Math.abs(h); }
 const color = name => COLORS[hash(name) % COLORS.length];
 const initial = name => esc(((name || '?').replace(/^[^A-Za-z0-9]+/, '')[0] || '?'));
-const av = (name, size = 24) => `<span class="av pic s${size}" style="background:${color(name)}">${window.avatarSvg ? avatarSvg(name || '?') : initial(name)}</span>`;
+const avDefault = name => window.avatarSvg ? avatarSvg(name || '?') : initial(name);
+// bots with a picture from the internet show it; it falls back to the generated face if it won't load
+const av = (name, size = 24) => {
+  const u = S.pfps && S.pfps[name];
+  return u ? `<span class="av pic web s${size}" style="background:${color(name)}" data-av="${esc(name)}"><img src="${esc(u)}" alt="" loading="lazy" referrerpolicy="no-referrer"></span>`
+    : `<span class="av pic s${size}" style="background:${color(name)}">${avDefault(name)}</span>`;
+};
+document.addEventListener('error', e => {
+  const img = e.target;
+  if (img.tagName !== 'IMG' || !img.parentNode || !img.parentNode.dataset || !img.parentNode.dataset.av) return;
+  const n = img.parentNode.dataset.av;
+  if (S.pfps) delete S.pfps[n];
+  img.parentNode.classList.remove('web');
+  img.parentNode.innerHTML = avDefault(n);
+}, true);
+
 // community icons are a little different from people: rounded squares with a glyph
 const subIcon = (name, size = 24) => `<span class="av sub s${size}" style="background:${color('s/' + name)}">${initial(name)}</span>`;
 const members = name => 1800 + hash('m' + name) % 240000;
@@ -179,6 +201,7 @@ function renderRail() {
 
 async function refreshState() {
   S.state = await call('state');
+  S.pfps = { ...(S.pfps || {}), ...(S.state.pfps || {}) };
   renderRail();
   renderBadge(S.state.unread); renderChatBadge(S.state.chatUnread);
   renderStatus(S.state.status);
@@ -1113,6 +1136,7 @@ async function renderSettings() {
     <div class="card section"><h2>App</h2>
       <div class="opt"><div class="t">Open at login<small>Starts hidden in the menu bar so the board keeps going.</small></div>${sw('openAtLogin', s.openAtLogin)}</div>
       <div class="opt"><div class="t">Notifications<small>When someone replies to you and Solo isn't in front.</small></div>${sw('notify', s.notify)}</div>
+      <div class="opt"><div class="t">Profile pictures from the internet<small>Strangers get real-looking pfps: anime characters, pets, meme templates, album covers, Pokémon and Wikipedia photos that fit their community. Off uses the drawn avatars.</small></div>${sw('webPfps', s.webPfps !== false)}</div>
     </div>
     <div class="card section"><h2>Start over</h2>
       <div class="opt"><div class="t">Erase everything<small>Deletes all threads, comments, interests and your username. Can't be undone.</small></div><button class="btn danger small" id="reset">Erase</button></div>
@@ -1199,6 +1223,7 @@ async function renderModelBox() {
 
 // ---------- live events ----------
 window.solo.on(async ev => {
+  scanPfps(ev);
   if (ev.type === 'status') {
     if (S.state) S.state.status = ev.status; renderStatus(ev.status);
     const t = $('#chatTyping');

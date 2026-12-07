@@ -14,6 +14,7 @@ const DEFAULT_SETTINGS = {
   openAtLogin: false,
   notify: true,
   paused: false,
+  webPfps: true,           // bots get profile pictures from around the internet (src/main/pfp.js)
   cloud: true,             // keep the board alive on a server while the Mac sleeps (src/main/cloud.js)
   cloudUrl: '',            // e.g. https://solo-sync.example.com (your own deploy of server/)
   cloudKey: '',
