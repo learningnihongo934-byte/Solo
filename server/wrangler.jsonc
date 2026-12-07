@@ -1,0 +1,14 @@
+{
+  // Solo's cloud server: keeps the board alive while your Mac sleeps. ../build.sh cloud
+  // Secrets (wrangler secret put): SOLO_KEY (the app's key), GROQ_KEY (optional, console.groq.com)
+  "name": "solo-sync",
+  "main": "worker.js",
+  "compatibility_date": "2025-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "ai": { "binding": "AI" },
+  "durable_objects": { "bindings": [{ "name": "CLOUD", "class_name": "Cloud" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cloud"] }],
+  // solo-sync.rennko.tech/* is more specific than Rennko Cloud's *.rennko.tech/* route, so this host stays here
+  "routes": [{ "pattern": "solo-sync.rennko.tech", "custom_domain": true }, { "pattern": "solo-sync.rennko.tech/*", "zone_name": "rennko.tech" }],
+  "workers_dev": true
+}

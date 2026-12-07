@@ -1,6 +1,6 @@
 // The engine: a single loop that decides what the AI users do next, writes it with the
 // local model, and learns what you like from your posts, comments and votes.
-const { EventEmitter } = require('events');
+const { EventEmitter } = require('./emitter');
 const { Names } = require('./names');
 const { factsFor, factsBlock, factsInText } = require('./facts');
 const rubric = require('./rubric');

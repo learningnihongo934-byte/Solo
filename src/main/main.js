@@ -6,6 +6,7 @@ const { Store } = require('./store');
 const { LLM } = require('./llm');
 const { Engine, normTag } = require('./engine');
 const { Guard } = require('./guard');
+const { CloudLink } = require('./cloud');
 
 // a test copy with its own data folder (SOLO_HOME) can run next to the real app
 if (process.env.SOLO_HOME) app.setPath('userData', process.env.SOLO_HOME);
@@ -17,6 +18,9 @@ const guard = new Guard(() => store.data.settings);
 const llm = new LLM(() => store.data.settings, guard);
 const engine = new Engine(store, llm);
 const d = () => store.data;
+// test copies and screenshot runs never talk to the real server
+const cloud = new CloudLink(store, engine, (got, awayFrom) => welcomeBack(got, awayFrom));
+const cloudAllowed = !process.env.SOLO_HOME && !process.env.SOLO_SHOTS;
 
 let win = null, tray = null, quitting = false;
 
@@ -300,8 +304,12 @@ const api = {
     }
     return name;
   },
+  cloudStatus() { return cloudAllowed ? cloud.status() : { configured: false }; },
+  awaySummary() { const a = d().away; return a && !a.seen ? a : null; },
+  dismissAway() { if (d().away) { d().away.seen = true; store.save(); } return true; },
   setSettings(patch) {
     Object.assign(d().settings, patch);
+    if (cloudAllowed && ('cloud' in patch || 'cloudUrl' in patch || 'cloudKey' in patch)) cloud.ping();
     if ('openAtLogin' in patch) setLogin(!!patch.openAtLogin);
     store.save();
     engine.wake();
@@ -497,7 +505,39 @@ function updateTray() {
 
 app.on('second-instance', showWindow);
 app.on('activate', showWindow);
-app.on('before-quit', () => { quitting = true; store.flush(); });
+app.on('before-quit', e => {
+  quitting = true; store.flush();
+  // hand the board to the server before going (at most a few seconds)
+  if (cloudAllowed && cloud.on && !cloud.leaving) {
+    e.preventDefault(); cloud.leaving = true;
+    cloud.ping({ away: true, ms: 4000 }).finally(() => app.quit());
+  }
+});
+
+// coming back: what the server wrote while you were gone
+function welcomeBack(got, awayFrom) {
+  const replies = got.inbox.filter(i => ['comment_reply', 'post_reply', 'mention'].includes(i.type)).length;
+  const prev = d().away && !d().away.seen ? d().away : null;
+  const a = {
+    from: prev ? prev.from : awayFrom || Date.now(), to: Date.now(), seen: false,
+    threads: (prev ? prev.threads : 0) + got.posts.length,
+    comments: (prev ? prev.comments : 0) + got.comments.length,
+    replies: (prev ? prev.replies : 0) + replies,
+    dms: (prev ? prev.dms : 0) + got.msgs.length,
+    people: [...new Set([...(prev ? prev.people : []), ...got.msgs.map(m => m.from)])].slice(0, 6),
+    top: [...got.posts.map(p => ({ id: p.id, title: p.title, sub: p.sub })), ...(prev ? prev.top : [])].slice(0, 4),
+  };
+  d().away = a; store.save();
+  push({ type: 'away' }); push({ type: 'unread', unread: d().inbox.filter(i => !i.read).length }); push({ type: 'chatUnread', n: chatUnread() }); push({ type: 'subs' });
+  updateTray();
+  const bits = [a.replies && plural(a.replies, 'reply', 'replies'), a.dms && plural(a.dms, 'DM'), a.comments && plural(a.comments, 'new comment'), a.threads && plural(a.threads, 'new thread')].filter(Boolean);
+  if (d().settings.notify && bits.length && Notification.isSupported()) {
+    const n = new Notification({ title: 'While you were away', body: bits.join(', ') });
+    n.on('click', () => { showWindow(); push({ type: 'navigate', hash: '#/' }); });
+    n.show();
+  }
+}
+function plural(n, one, many) { return `${n} ${n === 1 ? one : many || one + 's'}`; }
 app.on('window-all-closed', () => { /* stay alive in the menu bar */ });
 
 async function shots(dir) {
@@ -538,6 +578,13 @@ app.whenReady().then(() => {
   createWindow(!hidden);
   if (hidden && app.dock) { app.dock.hide(); engine.visible = false; }
   if (!process.env.SOLO_SHOTS) engine.start(); // screenshot runs never touch the model
+  if (cloudAllowed) {
+    cloud.start();
+    const pm = require('electron').powerMonitor;
+    const leave = () => { if (cloud.on) cloud.ping({ away: true, ms: 4000 }); };
+    pm.on('suspend', leave); pm.on('shutdown', leave);
+    pm.on('resume', () => setTimeout(() => cloud.ping(), 4000));   // give the network a moment
+  }
   setInterval(() => updateTray(), 60000);
   // SOLO_SHOTS=/dir: render each page and save a PNG (for checking the UI without a screen)
   if (process.env.SOLO_SHOTS) shots(process.env.SOLO_SHOTS).catch(e => console.error('shots', e));

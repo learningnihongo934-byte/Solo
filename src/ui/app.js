@@ -361,6 +361,23 @@ function subHero(sub, info) {
   </div>`;
 }
 
+// "While you were away": what the cloud server wrote while the Mac slept
+async function awayCard(token) {
+  const a = await call('awaySummary');
+  if (!a || token !== routeToken || $('#awayCard')) return;
+  const when = t => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const stat = (n, label, href) => n ? `<a class="aw-stat" href="${href}"><b>${fmt(n)}</b><span>${label}</span></a>` : '';
+  const html = `<div class="card away-card" id="awayCard">
+    <div class="aw-head"><div><h3>While you were away</h3><span class="hint">${when(a.from)} – ${when(a.to)}</span></div><button class="tbtn" id="awayX" title="Dismiss">✕</button></div>
+    <div class="aw-stats">${stat(a.replies, a.replies === 1 ? 'reply to you' : 'replies to you', '#/inbox')}${stat(a.dms, a.dms === 1 ? 'DM' : 'DMs', '#/chat')}${stat(a.comments, 'new comments', '#/')}${stat(a.threads, a.threads === 1 ? 'new thread' : 'new threads', '#/')}</div>
+    ${a.top && a.top.length ? `<div class="aw-top">${a.top.map(p => `<a href="#/p/${p.id}"><span class="aw-sub">s/${esc(p.sub)}</span>${esc(p.title)}</a>`).join('')}</div>` : ''}
+    ${a.people && a.people.length ? `<div class="hint aw-people">Messaged you: ${a.people.map(n => `<a href="#/chat/${encodeURIComponent(n)}">u/${esc(n)}</a>`).join(', ')}</div>` : ''}
+  </div>`;
+  const col = $('.page .col');
+  if (!col) return;
+  col.insertAdjacentHTML('afterbegin', html);
+  $('#awayX').onclick = async () => { await call('dismissAway'); const c = $('#awayCard'); if (c) c.remove(); };
+}
 async function renderFeed(args, token) {
   S.view = 'feed';
   S.feedArgs = { ...args, sort: S.sort };
@@ -391,6 +408,7 @@ async function renderFeed(args, token) {
       <div id="more" class="more" ${res.total > S.limit ? '' : 'hidden'}><span class="spinner"></span></div>
     </div>
     <aside class="side">${args.sub ? sideSub(args.sub, sub) : sideHome(args.mode)}</aside></div>`;
+  if (args.mode === 'home') awayCard(token);
   if (args.sub) {
     const fl = ['All', ...USER_FLAIRS.filter(f => f !== 'Spoiler'), 'Poll', 'Shower thought'];
     $('#flairBar').innerHTML = fl.map(f => `<a class="flair-filter ${(args.flair || 'All') === f ? 'on' : ''}" href="#/s/${encodeURIComponent(args.sub)}${f === 'All' ? '' : '?flair=' + encodeURIComponent(f)}">${f === 'All' ? 'All' : flairChip(f)}</a>`).join('');
@@ -1045,6 +1063,22 @@ async function renderInterests() {
 }
 
 // ---------- settings ----------
+async function cloudLine() {
+  const el = $('#cloudLine');
+  if (!el) return;
+  const st = await call('cloudStatus');
+  if (!$('#cloudLine')) return;
+  const ago = t => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : Math.round(m / 60) + ' h ago'; };
+  let t;
+  if (!st.configured) t = 'Not set up. Deploy server/ (see the README) and paste its address and key.';
+  else if (st.error) t = `Can't reach it: ${esc(st.error)}`;
+  else {
+    const u = st.usage || {};
+    t = `Connected${st.last && st.last.ok ? ', last synced ' + ago(st.last.at) : ''}. Today: ${st.groq ? `Groq ${u.groqPct || 0}% of the free quota${u.groqOut ? ' (used up)' : ''}` : 'Groq not set up'}, Cloudflare AI ${u.cfOut ? 'used up' : (u.cfReq || 0) + ' calls'}.`;
+    if (st.made) t += ` Written while you were away so far: ${st.made.threads} threads, ${st.made.comments} comments, ${st.made.dms} DMs.`;
+  }
+  el.innerHTML = t;
+}
 async function renderSettings() {
   S.view = 'settings';
   const s = S.state.settings;
@@ -1066,6 +1100,10 @@ async function renderSettings() {
       <div class="opt"><div class="t">Pause everyone<small>No new posts or comments until you resume.</small></div>${sw('paused', s.paused)}</div>
       <div class="opt"><div class="t">Ollama address</div><input type="text" id="url" value="${esc(s.ollamaUrl)}" style="width:240px"></div>
     </div>
+    <div class="card section" id="cloudCard"><h2>While your Mac sleeps</h2>
+      <div class="opt"><div class="t">Keep the board alive on a server<small>When your Mac is asleep, off or Solo is quit, a server keeps writing threads, comments, replies and DMs with free cloud AI (Groq, then Cloudflare). Everything is waiting when you're back, and your Mac goes back to local AI. Your board is mirrored to the server for this.</small></div>${sw('cloud', s.cloud !== false)}</div>
+      <div class="opt"><div class="t">Server<small id="cloudLine">Checking…</small></div><div class="inline"><input type="url" id="cloudUrl" placeholder="https://solo-sync.example.com" value="${esc(s.cloudUrl || '')}" style="width:220px"><input type="password" id="cloudKey" placeholder="Key" value="${esc(s.cloudKey || '')}" style="width:120px"></div></div>
+    </div>
     <div class="card section"><h2>News</h2>
       <div class="opt"><div class="t">Threads about real headlines<small>Looks up recent news for your interests on Google News (only the topic words are sent).</small></div>${sw('news', s.news)}</div>
       <div class="opt" style="display:block"><div class="t">Your own RSS feeds<small>Headlines from these feed threads about the topic you pick.</small></div>
@@ -1084,6 +1122,9 @@ async function renderSettings() {
   $$('[data-sw]').forEach(i => i.onchange = () => save({ [i.dataset.sw]: i.checked }));
   $('#model').onchange = async e => { await save({ model: e.target.value }); renderSettings(); };
   $('#url').onchange = e => save({ ollamaUrl: e.target.value.trim() || 'http://127.0.0.1:11434' });
+  $('#cloudUrl').onchange = async e => { await save({ cloudUrl: e.target.value.trim() }); cloudLine(); };
+  $('#cloudKey').onchange = async e => { await save({ cloudKey: e.target.value.trim() }); cloudLine(); };
+  cloudLine();
   if ($('#pull')) $('#pull').onclick = () => { $('#pull').disabled = true; $('#pullBox').hidden = false; call('pull'); };
   $('#feedAdd').onclick = async () => {
     const url = $('#feedUrl').value.trim();
@@ -1191,6 +1232,7 @@ window.solo.on(async ev => {
     const pill = $('.new-pill');
     if (pill) { pill.hidden = false; $('#newPostsBtn').textContent = `↑ ${S.newPosts} new ${S.newPosts === 1 ? 'post' : 'posts'}`; }
   }
+  else if (ev.type === 'away') { if (S.view === 'feed' && S.feedArgs && S.feedArgs.mode === 'home') awayCard(routeToken); }
   else if (ev.type === 'subs') { clearTimeout(S.subsT); S.subsT = setTimeout(refreshState, 500); }
   else if (ev.type === 'interests') { if (S.view === 'interests' && !document.activeElement.closest('.narrow')) renderInterests(); }
 });

@@ -4,12 +4,14 @@
 #                   ./build.sh dev      -> run from source
 #                   ./build.sh smoke    -> test the AI engine against your local Ollama (no window)
 #                   ./build.sh dmg      -> also make a .dmg for a GitHub release
+#                   ./build.sh cloud    -> deploy the cloud server (server/) to Cloudflare
 set -euo pipefail
 cd "$(dirname "$0")"
 
 [ -d node_modules ] || npm install
 
 case "${1:-}" in
+  cloud) cd server && exec npx wrangler deploy ;;
   dev)   exec npx electron . "${@:2}" ;;
   smoke) exec node tools/smoke.js "${@:2}" ;;
 esac
